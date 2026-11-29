@@ -39,6 +39,7 @@ from application.booking.service import (_count, _dt, _fetch_view, _free_slot_ro
                                          _patient_id, _safe)
 from application.common import rules
 from application.common.api import ApiError, fmt_utc
+from application.notification.context import appointment_context, enrich
 
 log = logging.getLogger()
 
@@ -184,11 +185,12 @@ def publish(conn, deps, state):
             view = _fetch_view(cur, appointment_id, now)["appointment"]
         conn.rollback()
         deps.metrics.put("ReschedulesSucceeded", 1)
-        deps.events.publish(events.APPOINTMENT_RESCHEDULED, {
+        deps.events.publish(events.APPOINTMENT_RESCHEDULED, enrich({
             "appointment_id": appointment_id, "patient_id": state["patient_id"], "doctor_id": state["doctor_id"],
             "from_slot_id": state["original_slot_id"], "to_slot_id": state["target_slot_id"],
             "from_starts_at_utc": state["original"]["starts_at_utc"], "starts_at_utc": view["start_utc"],
-            "ends_at_utc": view["end_utc"], "reschedule_count": state["reschedule_count"] + 1})
+            "ends_at_utc": view["end_utc"], "reschedule_count": state["reschedule_count"] + 1},
+            appointment_context(conn, appointment_id)))
         deps.events.publish(events.SLOT_SEAT_FREED, {
             "slot_id": state["original_slot_id"], "doctor_id": state["doctor_id"], "seats_freed": 1,
             "starts_at_utc": state["original"]["starts_at_utc"]})

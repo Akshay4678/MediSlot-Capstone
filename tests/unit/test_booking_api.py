@@ -287,3 +287,11 @@ def test_a_missing_dynamodb_table_is_a_clean_503_not_a_stack_trace(world, monkey
     assert "ResourceNotFound" not in json.dumps(body)
     # nothing was booked
     assert call(patient_handler, "GET", "/appointments")[1]["total"] == 0
+
+
+def test_booking_event_carries_names_for_the_email(world):
+    conn, deps = world
+    status, body = call(patient_handler, "POST", "/appointments", body={"slot_id": "slot"})
+    assert status == 201
+    event = deps.events.of("AppointmentBooked")[0]
+    assert event["doctor_name"].startswith("Dr. ") and event["patient_name"] and event["type_name"]

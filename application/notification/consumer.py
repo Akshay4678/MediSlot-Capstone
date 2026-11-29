@@ -21,6 +21,7 @@ import json
 import logging
 import os
 from collections import namedtuple
+from datetime import datetime, timedelta, timezone
 
 from application.booking import events
 from application.notification import dispatch_log as dl
@@ -32,8 +33,37 @@ PATIENT, DOCTOR = "PATIENT", "DOCTOR"
 Notice = namedtuple("Notice", "dispatch_id recipient event subject text")
 
 
+IST = timezone(timedelta(hours=5, minutes=30))
+ARRIVE = "Please try to be there 30 minutes before your appointment time, or earlier."
+
+
+def _ist(value):
+    """'2026-11-30T08:45:00Z' -> 'Mon, 30 Nov 2026 at 02:15 PM IST' (always IST)."""
+    if not value:
+        return ""
+    try:
+        dt = datetime.fromisoformat(str(value).replace("Z", "+00:00").replace(" ", "T"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        local = dt.astimezone(IST)
+        return f"{local.strftime('%a, %d %b %Y')} at {local.strftime('%I:%M %p')} IST"
+    except ValueError:
+        return str(value)
+
+
 def _when(detail):
-    return str(detail.get("starts_at_utc") or "").replace("T", " ").replace("Z", " UTC").strip()
+    return _ist(detail.get("starts_at_utc"))
+
+
+def _with(detail):
+    """'with Dr. Raju (Quick Consult)'"""
+    doctor = detail.get("doctor_name") or "your doctor"
+    kind = detail.get("type_name")
+    return f"with {doctor} ({kind})" if kind else f"with {doctor}"
+
+
+def _patient(detail):
+    return detail.get("patient_name") or "A patient"
 
 
 def plan(detail_type, detail):
@@ -41,35 +71,41 @@ def plan(detail_type, detail):
     appt = detail.get("appointment_id")
     when = _when(detail)
     if detail_type == events.APPOINTMENT_BOOKED:
-        text = f"Appointment {appt} is confirmed for {when}."
-        return [Notice(f"{appt}#BOOKED#{r}", r, detail_type, "Appointment booked", text) for r in (PATIENT, DOCTOR)]
+        mine = f"Your appointment {_with(detail)} is booked for {when}. {ARRIVE}"
+        theirs = f"{_patient(detail)} has booked an appointment with you ({detail.get('type_name') or 'consultation'}) for {when}."
+        return [Notice(f"{appt}#BOOKED#{PATIENT}", PATIENT, detail_type, "Appointment booked", mine),
+                Notice(f"{appt}#BOOKED#{DOCTOR}", DOCTOR, detail_type, "New appointment", theirs)]
     if detail_type == events.APPOINTMENT_RESCHEDULED:
         n = detail.get("reschedule_count", 1)
-        text = f"Appointment {appt} was moved to {when}."
-        return [Notice(f"{appt}#RESCHEDULED{n}#{r}", r, detail_type, "Appointment rescheduled", text)
-                for r in (PATIENT, DOCTOR)]
+        mine = f"Your appointment {_with(detail)} was moved to {when}. {ARRIVE}"
+        theirs = f"{_patient(detail)} moved their appointment with you to {when}."
+        return [Notice(f"{appt}#RESCHEDULED{n}#{PATIENT}", PATIENT, detail_type, "Appointment rescheduled", mine),
+                Notice(f"{appt}#RESCHEDULED{n}#{DOCTOR}", DOCTOR, detail_type, "Appointment rescheduled", theirs)]
     if detail_type == events.APPOINTMENT_CANCELLED:
         refund = detail.get("refund") or {}
         money = f" Refund: {refund.get('amount')} ({refund.get('percentage')}%)." if refund else ""
+        at = f" on {when}" if when else ""
         if detail.get("cancelled_by") == "doctor":
-            text = f"Appointment {appt} was cancelled by the doctor.{money}"
+            text = f"Your appointment {_with(detail)}{at} was cancelled by the doctor.{money}"
             return [Notice(f"{appt}#CANCELLED#{PATIENT}", PATIENT, detail_type, "Appointment cancelled by the doctor", text)]
-        text = f"Appointment {appt} was cancelled by the patient.{money}"
-        return [Notice(f"{appt}#CANCELLED#{r}", r, detail_type, "Appointment cancelled", text) for r in (PATIENT, DOCTOR)]
+        mine = f"Your appointment {_with(detail)}{at} was cancelled.{money}"
+        theirs = f"{_patient(detail)} cancelled their appointment with you{at}."
+        return [Notice(f"{appt}#CANCELLED#{PATIENT}", PATIENT, detail_type, "Appointment cancelled", mine),
+                Notice(f"{appt}#CANCELLED#{DOCTOR}", DOCTOR, detail_type, "Appointment cancelled", theirs)]
     if detail_type == events.WAITLIST_OFFER_ISSUED:
         offer = detail.get("offer_id")
-        text = (f"A seat is held for you until {detail.get('expires_at_utc')}. "
-                f"Accept offer {offer} before then or it passes to the next patient.")
+        text = (f"A seat {_with(detail)} on {when} is being held for you for {detail.get('hold_minutes', 15)} minutes. "
+                "Open MediSlot and accept it before then, or it passes to the next patient.")
         return [Notice(f"{offer}#OFFER_ISSUED#{PATIENT}", PATIENT, detail_type, "A seat is held for you", text)]
     if detail_type == events.WAITLIST_OFFER_EXPIRED:
         offer = detail.get("offer_id")
         return [Notice(f"{offer}#OFFER_EXPIRED#{PATIENT}", PATIENT, detail_type, "Your waitlist offer expired",
-                       f"Offer {offer} expired and the seat was passed to the next patient.")]
+                       f"Your held seat {_with(detail)} expired and was passed to the next patient.")]
     if detail_type == events.REMINDER_DUE:
         interval = str(detail.get("reminder_type") or "").upper()
         label = "24 hours" if interval == "24H" else "2 hours"
         return [Notice(f"{appt}#REMINDER_{interval}#{PATIENT}", PATIENT, detail_type, f"Reminder: appointment in {label}",
-                       f"Your appointment {appt} starts at {when}.")]
+                       f"Reminder: your appointment {_with(detail)} is on {when}. {ARRIVE}")]
     return []
 
 

@@ -32,6 +32,7 @@ from application.booking.service import (_APPT_SELECT, _check_slot_and_patient, 
                                          _free_slot_row, _load_slot, _patient_id, _safe)
 from application.common import rules
 from application.common.api import ApiError, as_date, fmt_time, fmt_utc, new_id
+from application.notification.context import appointment_context, enrich, slot_context
 from application.waitlist import store as wl
 
 log = logging.getLogger()
@@ -193,10 +194,10 @@ def _issue(conn, deps, slot, waiters, now, rds_counted):
             store.unclaim(slot_id, patient_id)
             raise
         deps.metrics.put("OffersIssued", 1)
-        deps.events.publish(events.WAITLIST_OFFER_ISSUED, {
+        deps.events.publish(events.WAITLIST_OFFER_ISSUED, enrich({
             "offer_id": offer_id, "slot_id": slot_id, "patient_id": patient_id, "doctor_id": slot["doctor_id"],
             "expires_at_utc": wl.iso(expires) + "Z", "starts_at_utc": fmt_utc(_dt(slot["start_utc"])),
-            "hold_minutes": rules.hold_offer_minutes()})
+            "hold_minutes": rules.hold_offer_minutes()}, slot_context(conn, slot_id)))
         return {"offer_id": offer_id, "patient_id": patient_id, "slot_id": slot_id, "expires_at": expires}
 
     # Nobody could take the seat: give it back so it is bookable again.
@@ -310,10 +311,11 @@ def accept(conn, deps, user_id, offer_id):
         result = _fetch_view(cur, appointment_id, now)
     conn.rollback()
     view = result["appointment"]
-    deps.events.publish(events.APPOINTMENT_BOOKED, {
+    deps.events.publish(events.APPOINTMENT_BOOKED, enrich({
         "appointment_id": appointment_id, "patient_id": patient_id, "doctor_id": slot["doctor_id"], "slot_id": slot_id,
         "consultation_type_id": slot["consultation_type_id"], "starts_at_utc": view["start_utc"],
-        "ends_at_utc": view["end_utc"], "fee": view["fee"], "via": "waitlist"})
+        "ends_at_utc": view["end_utc"], "fee": view["fee"], "via": "waitlist"},
+        appointment_context(conn, appointment_id)))
     return 201, result
 
 
@@ -332,8 +334,9 @@ def sweep_expired(conn, deps):
         expired += 1
         store.remove(offer["slot_id"], offer["patient_id"])
         deps.metrics.put("OffersExpired", 1)
-        deps.events.publish(events.WAITLIST_OFFER_EXPIRED, {
-            "offer_id": offer["offer_id"], "slot_id": offer["slot_id"], "patient_id": offer["patient_id"]})
+        deps.events.publish(events.WAITLIST_OFFER_EXPIRED, enrich({
+            "offer_id": offer["offer_id"], "slot_id": offer["slot_id"], "patient_id": offer["patient_id"]},
+            slot_context(conn, offer["slot_id"])))
         try:
             if _hand_over_seat(conn, deps, offer["slot_id"], now):
                 passed_on += 1

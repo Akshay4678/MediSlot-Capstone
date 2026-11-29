@@ -25,6 +25,7 @@ from application.booking import events, idempotency, refunds
 from application.booking.errors import ContentionExceeded, SlotFull
 from application.common import rules
 from application.common.api import ApiError, as_date, clean_text, fmt_time, fmt_utc, money, new_id, parse_date
+from application.notification.context import appointment_context, enrich
 
 log = logging.getLogger()
 
@@ -310,11 +311,11 @@ def _book_once(conn, deps, patient_id, slot_id, notes, key, now):
     conn.rollback()
     view = result["appointment"]
     deps.metrics.put("BookingsConfirmed", 1)
-    deps.events.publish(events.APPOINTMENT_BOOKED, {
+    deps.events.publish(events.APPOINTMENT_BOOKED, enrich({
         "appointment_id": appointment_id, "patient_id": patient_id, "doctor_id": slot["doctor_id"],
         "slot_id": slot_id, "consultation_type_id": slot["consultation_type_id"],
         "starts_at_utc": view["start_utc"], "ends_at_utc": view["end_utc"], "fee": view["fee"],
-        "seats_booked": reservation.booked_count})
+        "seats_booked": reservation.booked_count}, appointment_context(conn, appointment_id)))
     return 201, result, False
 
 
@@ -465,10 +466,11 @@ def cancel_by_patient(conn, deps, user_id, appointment_id, body=None):
 
     _safe(deps.slots.release, appt["slot_id"])  # after commit: the appointment is already cancelled
     deps.metrics.put("CancellationsByTier", 1, {"Tier": refund["tier"]})
-    deps.events.publish(events.APPOINTMENT_CANCELLED, {
+    deps.events.publish(events.APPOINTMENT_CANCELLED, enrich({
         "appointment_id": appointment_id, "patient_id": patient_id, "doctor_id": appt["doctor_id"],
         "slot_id": appt["slot_id"], "cancelled_by": "patient",
-        "refund": {"tier": refund["tier"], "percentage": refund["percentage"], "amount": money(refund["amount"])}})
+        "refund": {"tier": refund["tier"], "percentage": refund["percentage"], "amount": money(refund["amount"])}},
+        appointment_context(conn, appointment_id)))
     deps.events.publish(events.SLOT_SEAT_FREED, {
         "slot_id": appt["slot_id"], "doctor_id": appt["doctor_id"], "seats_freed": 1,
         "starts_at_utc": fmt_utc(start)})
@@ -527,7 +529,7 @@ def close_slot_rows(cur, slot_id, reason, now):
     return cancelled
 
 
-def slot_closed(deps, doctor_id, slot_id, cancelled):
+def slot_closed(deps, doctor_id, slot_id, cancelled, conn=None):
     """After the commit of close_slot_rows(): give the seats back, clear the waitlist, count and announce."""
     held = 0
     if getattr(deps, "waitlist", None) is not None:
@@ -541,10 +543,13 @@ def slot_closed(deps, doctor_id, slot_id, cancelled):
     if cancelled:
         deps.metrics.put("CancellationsByTier", len(cancelled), {"Tier": refunds.DOCTOR_CANCELLED})
     for appt, refund in cancelled:
-        deps.events.publish(events.APPOINTMENT_CANCELLED, {
+        detail = {
             "appointment_id": appt["appointment_id"], "patient_id": appt["patient_id"], "doctor_id": doctor_id,
             "slot_id": slot_id, "cancelled_by": "doctor",
-            "refund": {"tier": refund["tier"], "percentage": refund["percentage"], "amount": money(refund["amount"])}})
+            "refund": {"tier": refund["tier"], "percentage": refund["percentage"], "amount": money(refund["amount"])}}
+        if conn is not None:
+            detail = enrich(detail, appointment_context(conn, appt["appointment_id"]))
+        deps.events.publish(events.APPOINTMENT_CANCELLED, detail)
 
 
 def cancel_slot_by_doctor(conn, deps, user_id, body):
@@ -576,7 +581,7 @@ def cancel_slot_by_doctor(conn, deps, user_id, body):
     except Exception:
         _safe(conn.rollback)
         raise
-    slot_closed(deps, doctor_id, slot_id, cancelled)
+    slot_closed(deps, doctor_id, slot_id, cancelled, conn)
     total = sum(r["amount"] for _, r in cancelled)
     return 200, {"slot_id": slot_id, "status": "CLOSED", "cancelled_appointments": len(cancelled),
                  "refunds_total": money(total) or 0.0}

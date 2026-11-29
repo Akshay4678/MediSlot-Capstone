@@ -15,6 +15,7 @@ from datetime import timedelta
 from application.booking import events
 from application.common.api import fmt_utc
 from application.notification import dispatch_log as dl
+from application.notification.context import appointment_context, enrich
 
 log = logging.getLogger()
 
@@ -41,9 +42,10 @@ def run(conn, deps, dispatch_log):
             if isinstance(starts, str):
                 from datetime import datetime
                 starts = datetime.fromisoformat(starts.replace(" ", "T"))
-            ok = deps.events.publish(events.REMINDER_DUE, {
+            ok = deps.events.publish(events.REMINDER_DUE, enrich({
                 "appointment_id": row["appointment_id"], "patient_id": row["patient_id"], "doctor_id": row["doctor_id"],
-                "slot_id": row["slot_id"], "reminder_type": label, "starts_at_utc": fmt_utc(starts)})
+                "slot_id": row["slot_id"], "reminder_type": label, "starts_at_utc": fmt_utc(starts)},
+                appointment_context(conn, row["appointment_id"])))
             if ok:
                 dispatch_log.mark_sent(key)
                 emitted += 1

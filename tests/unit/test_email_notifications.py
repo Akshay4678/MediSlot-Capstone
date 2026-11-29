@@ -46,7 +46,7 @@ def test_backfill_subscribes_every_active_patient_and_doctor_with_their_own_emai
     conn = Conn(SCHEMA)
     seed(conn.db, patients=2)
     client = SnsClient()
-    assert subscriptions.subscribe_all(conn, client) == {"patients": 2, "doctors": 2}
+    assert subscriptions.subscribe_all(conn, client) == {"patients": 2, "doctors": 2, "failed": 0, "errors": []}
     sent = {(c["TopicArn"], c["Endpoint"]) for c in client.calls}
     assert ("arn:patients", "p1@x") in sent and ("arn:doctors", "d1@x") in sent and ("arn:doctors", "d2@x") in sent
 
@@ -74,3 +74,12 @@ def test_creating_a_patient_profile_subscribes_the_registered_email(monkeypatch)
     assert status == 201
     assert [(c["Endpoint"], json.loads(c["Attributes"]["FilterPolicy"])["recipient_id"][0]) for c in client.calls] == [
         ("new@example.com", body["patient"]["patient_id"])]
+
+
+def test_backfill_reports_why_it_failed(monkeypatch):
+    monkeypatch.delenv("PATIENT_TOPIC_ARN", raising=False)
+    monkeypatch.setenv("DOCTOR_TOPIC_ARN", "arn:doctors")
+    conn = Conn(SCHEMA)
+    seed(conn.db, patients=1)
+    result = subscriptions.subscribe_all(conn, SnsClient(fail=True))
+    assert result["failed"] == 3 and any("PATIENT_TOPIC_ARN is not set" in e for e in result["errors"])

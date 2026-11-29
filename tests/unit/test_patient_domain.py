@@ -243,3 +243,9 @@ def test_slot_range_limits_and_past_slots(conn):
     assert err(lambda: discovery.slots(conn, "d1", {"from": "2026-11-05", "to": "2026-11-01"}, NOW)).code == "INVALID_RANGE"
     assert err(lambda: discovery.slots(conn, "d1", {}, NOW)).code == "INVALID_DATE"
     assert err(lambda: discovery.slots(conn, "zzz", {"date": "2026-11-12"}, NOW)).status == 404
+
+
+def test_profile_shows_the_registered_email_and_it_cannot_be_changed(conn):
+    shown = profile.get(conn, "u-a")[1]["patient"]
+    assert "email" in shown
+    assert err(lambda: profile.update(conn, "u-a", {"first_name": "X", "email": "other@example.com"})).code == "UNKNOWN_FIELD"

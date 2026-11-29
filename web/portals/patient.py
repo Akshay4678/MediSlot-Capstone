@@ -301,6 +301,10 @@ def profile():
             return redirect(url_for("patient.profile"))
         except ApiError as exc:
             flash(exc.message, "error")
+            try:
+                body["email"] = api_client.call("GET", "/patient/me")["patient"].get("email")
+            except ApiError:
+                pass
             return render_template("patient/profile.html", p=body)
     return render_template("patient/profile.html", p=api_client.call("GET", "/patient/me")["patient"])
 

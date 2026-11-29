@@ -6,6 +6,7 @@
   <form method="post" id="patient-profile-form">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <div class="form-grid">
+      <label>Email (registered)<input type="email" value="{{ p.email or '' }}" readonly disabled title="This is the email you registered with. It is used for your notifications and cannot be changed here."></label>
       <label>First name *<input name="first_name" value="{{ p.first_name or '' }}" maxlength="100" required></label>
       <label>Last name *<input name="last_name" value="{{ p.last_name or '' }}" maxlength="100" required></label>
       <label>Date of birth<input type="date" name="date_of_birth" value="{{ p.date_of_birth or '' }}"></label>

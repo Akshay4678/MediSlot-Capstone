@@ -19,6 +19,7 @@ EDITABLE = ("first_name", "last_name", "date_of_birth", "gender", "phone", "addr
 
 def _view(row):
     out = {c: row.get(c) for c in COLUMNS}
+    out["email"] = row.get("email")  # the sign-up address: shown to the patient, never editable
     if isinstance(out["date_of_birth"], (date, datetime)):
         out["date_of_birth"] = out["date_of_birth"].isoformat()[:10]
     return out
@@ -26,9 +27,10 @@ def _view(row):
 
 def _fetch(conn, user_id, active_only=True):
     """The patient's row. A closed (soft-deleted) profile is treated as not found unless asked for."""
-    sql = "SELECT " + ", ".join(COLUMNS) + " FROM patients WHERE user_id = %s"
+    sql = ("SELECT " + ", ".join("p." + c for c in COLUMNS) + ", u.email AS email FROM patients p "
+           "JOIN users u ON u.user_id = p.user_id WHERE p.user_id = %s")
     if active_only:
-        sql += " AND is_active = TRUE"
+        sql += " AND p.is_active = TRUE"
     with conn.cursor() as cur:
         cur.execute(sql, (user_id,))
         return cur.fetchone()

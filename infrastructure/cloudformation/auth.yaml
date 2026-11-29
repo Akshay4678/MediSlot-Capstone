@@ -23,6 +23,10 @@ Parameters:
     Type: String
     Description: Physical name of the Active Access Token DynamoDB table.
 
+  PatientTopicArn:
+    Type: String
+    Description: SNS topic of the patient notifications (the auth Lambda subscribes a new patient's e-mail to it).
+
 Resources:
   AuthLambdaExecutionRole:
     Type: AWS::IAM::Role
@@ -48,6 +52,11 @@ Resources:
                 Action:
                   - ssm:GetParameter
                 Resource: !Sub 'arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/${EnvironmentName}/auth/*'
+
+              - Sid: SubscribePatientEmail
+                Effect: Allow
+                Action: sns:Subscribe
+                Resource: !Ref PatientTopicArn
 
               - Sid: DecryptSsmSecureString
                 Effect: Allow

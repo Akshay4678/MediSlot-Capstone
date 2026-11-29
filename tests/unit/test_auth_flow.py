@@ -751,3 +751,12 @@ def test_only_patient_and_doctor_roles_exist_in_the_code():
                       "application/auth/logout.py application/auth/refresh.py application/auth/register.py "
                       "application/common/auth_utils.py). Found: " + "; ".join(hits))
     assert az.ALLOWED_ROLES == ("patient", "doctor")
+
+
+def test_registering_a_patient_requests_the_email_subscription_with_the_new_patient_id(sql_users, monkeypatch):
+    from application.notification import subscriptions
+    seen = []
+    monkeypatch.setattr(subscriptions, "ensure_subscribed", lambda role, entity, email, client=None: seen.append((role, entity, email)))
+    assert _register_patient()[0] == 201
+    patient_id = sql_users.q("SELECT patient_id FROM patients")[0][0]
+    assert seen == [("PATIENT", patient_id, "ann@example.com")]

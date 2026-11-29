@@ -34,3 +34,4 @@
 * Attended / No-show buttons are always visible for CONFIRMED appointments (locked until the start time); every patient and doctor is subscribed (SNS e-mail + filter policy on recipient_id) with the e-mail they registered with; SNS VPC endpoint added.
 * Attendance: Attended / No-show are active only while the slot is running (start to end). Unmarked = attended: shown as COMPLETED the moment the slot ends (lazy), stored by a 1-minute sweeper (jobs/attendance.py).
 * X-Ray removed (mentor's instruction): no tracing code, IAM, endpoint or stack settings remain. Ended slots on the doctor schedule show 'Slot over' / COMPLETED / NOT BOOKED instead of OPEN; the attendance hint is a hover tooltip.
+* Patients are subscribed to e-mail notifications at registration (the profile form only updates the row created then); auth Lambda gets the topic ARN and sns:Subscribe.

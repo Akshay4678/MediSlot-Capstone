@@ -43,6 +43,10 @@ Parameters:
   RefreshTokenTableName:
     Type: String
 
+  PatientTopicArn:
+    Type: String
+    Description: SNS topic of the patient notifications.
+
   TokenActiveListTableName:
     Type: String
 
@@ -72,6 +76,7 @@ Resources:
           DB_NAME: !Ref DatabaseName
           REFRESH_TOKEN_TABLE: !Ref RefreshTokenTableName
           TOKEN_ACTIVELIST_TABLE: !Ref TokenActiveListTableName
+          PATIENT_TOPIC_ARN: !Ref PatientTopicArn
       VpcConfig:
         SubnetIds: !Ref LambdaSubnetIds
         SecurityGroupIds:

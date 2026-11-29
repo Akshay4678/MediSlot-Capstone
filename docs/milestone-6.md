@@ -31,3 +31,6 @@ notices. AWS sends each person one "Confirm subscription" e-mail; nothing is del
 existed before this feature are subscribed by invoking the jobs Lambda once:
 `aws lambda invoke --function-name medislot-dev-jobs --payload '{"job":"subscribe_users"}' --cli-binary-format raw-in-base64-out out.json`.
 The Lambdas are in private subnets, so `network.yaml` has an SNS interface endpoint.
+
+A **patient** is subscribed at registration (the auth Lambda creates the patient row, so it requests the subscription
+right then; the profile form only updates that row). A **doctor** is subscribed when the doctor profile is first saved.

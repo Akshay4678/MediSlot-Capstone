@@ -883,6 +883,7 @@ jobs:
               "EnvironmentName=${ENVIRONMENT_NAME}" \
               "RefreshTokenTableName=${REFRESH_TOKEN_TABLE_NAME}" \
               "TokenActiveListTableName=${TOKEN_ACTIVELIST_TABLE_NAME}" \
+              "PatientTopicArn=${PATIENT_TOPIC_ARN}" \
             --no-fail-on-empty-changeset \
             --region "${AWS_REGION}"
 
@@ -950,6 +951,7 @@ jobs:
               "LambdaSubnetIds=${LAMBDA_SUBNET_1_ID},${LAMBDA_SUBNET_2_ID}" \
               "LambdaSecurityGroupId=${LAMBDA_SECURITY_GROUP_ID}" \
               "TokenActiveListTableName=${TOKEN_ACTIVELIST_TABLE_NAME}" \
+              "PatientTopicArn=${PATIENT_TOPIC_ARN}" \
               "RefreshTokenTableName=${REFRESH_TOKEN_TABLE_NAME}" \
               "DatabaseHost=${DB_HOST}" \
               "DatabaseName=${DB_NAME}" \
@@ -990,6 +992,7 @@ jobs:
               "EnvironmentName=${ENVIRONMENT_NAME}" \
               "RefreshTokenTableName=${REFRESH_TOKEN_TABLE_NAME}" \
               "TokenActiveListTableName=${TOKEN_ACTIVELIST_TABLE_NAME}" \
+              "PatientTopicArn=${PATIENT_TOPIC_ARN}" \
             --no-fail-on-empty-changeset \
             --region "${AWS_REGION}"
 

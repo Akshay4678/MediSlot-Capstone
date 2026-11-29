@@ -237,6 +237,12 @@ def _register(body, path_role):
     finally:
         conn.close()
 
+    if role == "PATIENT":
+        # The patient row already exists (it is created here), so the e-mail notification subscription is requested now;
+        # the profile form later only UPDATES it. AWS sends the confirmation e-mail. Never fails the registration.
+        from application.notification import subscriptions
+        subscriptions.ensure_subscribed(subscriptions.PATIENT, patient_id, email)
+
     payload = {"message": "Registration successful.", "user_id": user_id, "role": role.lower()}
     if role == "DOCTOR":
         payload["profile_complete"] = False  # completed through PUT /doctors/me

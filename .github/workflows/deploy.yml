@@ -46,7 +46,7 @@ jobs:
     steps:
 
       # ==========================================
-      # STEP 1: Checkout repository
+      # STEP 1: Checkout repository.
       # ==========================================
       - name: Checkout repository
         uses: actions/checkout@v4

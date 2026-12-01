@@ -18,7 +18,7 @@ HoldOffersTable one item per hold offer
     partition key  offer_id
     slot_id, patient_id, created_at, expires_at (epoch seconds), expires_at_utc (ISO text)
     status         LIVE | ACCEPTED | EXPIRED | CANCELLED
-    purge_at       DynamoDB TTL attribute: the item is deleted days after it ended (TTL only cleans up;
+    purge_at       DynamoDB TTL attribute: the item is deleted about a day after it ended (TTL only cleans up;
                    the LIVE -> EXPIRED transition is done by the sweeper, because TTL cannot drive state)
     GSI slot-index     slot_id + created_at
     GSI patient-index  patient_id + created_at
@@ -32,7 +32,10 @@ import calendar
 
 from application.booking.errors import is_conditional_failure
 
-PURGE_AFTER_SECONDS = 7 * 24 * 3600
+# An offer row is only needed while it is LIVE and, for a short time after, so that (a) a retried accept of an ACCEPTED
+# offer still finds its appointment and (b) a late accept gets the clear OFFER_EXPIRED answer. The margin also covers a
+# sweeper outage: a LIVE offer must never be deleted before the sweeper has handed its seat on. One day is plenty.
+PURGE_AFTER_SECONDS = 24 * 3600
 
 WAITING, OFFERED = "WAITING", "OFFERED"
 LIVE, ACCEPTED, EXPIRED, CANCELLED = "LIVE", "ACCEPTED", "EXPIRED", "CANCELLED"

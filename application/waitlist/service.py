@@ -191,7 +191,8 @@ def _issue(conn, deps, slot, waiters, now, rds_counted):
         try:
             store.create_offer(offer_id, slot_id, patient_id, now, expires)
         except Exception:
-            store.unclaim(slot_id, patient_id)
+            store.unclaim(slot_id, patient_id)  # the patient goes back to WAITING ...
+            _safe(_release_seat, conn, deps, slot_id)  # ... and the seat they would have held is given back
             raise
         deps.metrics.put("OffersIssued", 1)
         deps.events.publish(events.WAITLIST_OFFER_ISSUED, enrich({

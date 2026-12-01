@@ -348,3 +348,30 @@ def test_a_doctor_cancelling_the_slot_cancels_offers_and_clears_the_queue(world)
     assert live(deps) == [] and deps.waitlist.entries_for_slot("slot") == []
     assert deps.slot_table.items["slot"]["booked_count"] == 0
     assert slot_row(conn)[0] == "CLOSED"
+
+
+def test_if_the_offer_cannot_be_created_the_patient_is_waiting_again_and_the_seat_is_given_back(world, monkeypatch):
+    conn, deps = world
+    appt = full_slot(conn, deps)
+    queue_up(conn, deps, ["u-2"])
+
+    def boom(*a, **k):
+        raise RuntimeError("DynamoDB unavailable")
+    monkeypatch.setattr(deps.waitlist, "create_offer", boom)
+    service.cancel_by_patient(conn, deps, "u-1", appt)   # the freed seat is offered best-effort: the failure is swallowed
+
+    assert deps.waitlist.get_entry("slot", "p-2")["status"] == "WAITING"
+    assert slot_row(conn) == ("OPEN", 0)
+    assert deps.slot_table.items["slot"]["booked_count"] == 0
+    assert live(deps) == []
+    monkeypatch.undo()
+    assert waitlist.offer_next(conn, deps, "slot")["patient_id"] == "p-2"   # the retry (SQS path) can still offer it
+
+
+def test_an_offer_row_is_purged_one_day_after_it_ends_not_a_week(world):
+    conn, deps = world
+    appt = full_slot(conn, deps)
+    queue_up(conn, deps, ["u-2"])
+    service.cancel_by_patient(conn, deps, "u-1", appt)
+    offer = live(deps)[0]
+    assert offer["purge_at"] - offer["expires_at"] == 24 * 3600

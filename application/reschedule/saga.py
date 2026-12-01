@@ -3,7 +3,7 @@
 Why a saga
   Two seats live in two systems (the DynamoDB counters of the two slots) and the appointment lives in RDS.
   There is no transaction across them, so the move is split into small steps, each with an explicit undo.
-  AWS Step Functions (infrastructure/cloudformation/workflows.yaml) runs the steps, retries the ones that can
+  AWS Step Functions (infrastructure/cloudformation/workflow.yaml) runs the steps, retries the ones that can
   be retried and runs the compensation when a later step fails. This module holds the steps themselves.
 
 The steps, in order
@@ -240,7 +240,7 @@ def compensate(conn, deps, state):
 def run_local(conn, deps, user_id, appointment_id, target_slot_id):
     """Runs the exact state machine in-process (unit tests, local development).
 
-    Mirrors workflows.yaml: Validate -> ClaimTarget -> MoveAppointment -> ReleaseOriginal -> Publish, with the
+    Mirrors workflow.yaml: Validate -> ClaimTarget -> MoveAppointment -> ReleaseOriginal -> Publish, with the
     Catch of MoveAppointment and ReleaseOriginal leading to Compensate. Returns (status, body).
     """
     state = {"user_id": user_id, "appointment_id": appointment_id, "target_slot_id": target_slot_id}

@@ -3,7 +3,7 @@
 Triggers
   EventBridge Scheduler  {"job": "expire_offers"}   every minute   -> waitlist.sweep_expired
                          {"job": "reminders"}       every 5 min    -> reminders.run
-                         {"job": "attendance"}       every 5 min    -> attendance.run
+                         {"job": "attendance"}       every minute    -> attendance.run
   SQS (waitlist queue)   SlotSeatFreed events       -> waitlist.offer_next  (own queue and dead-letter queue)
 
 Every job is safe to run twice: the work is guarded by conditional writes (see each module).

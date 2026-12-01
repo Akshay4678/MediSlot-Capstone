@@ -59,7 +59,7 @@ def test_the_consumer_addresses_each_notice_to_the_right_person_and_sends_readab
     by_topic = {s["TopicArn"]: s for s in sns.sent}
     assert by_topic["arn:p"]["MessageAttributes"]["recipient_id"]["StringValue"] == "p-1"
     assert by_topic["arn:d"]["MessageAttributes"]["recipient_id"]["StringValue"] == "d-9"
-    assert by_topic["arn:p"]["Message"].startswith("Your appointment with your doctor is booked")  # plain text, not JSON
+    assert by_topic["arn:p"]["Message"].startswith("Hello,")  # plain text, not JSON
 
 
 def test_creating_a_patient_profile_subscribes_the_registered_email(monkeypatch):
@@ -89,7 +89,15 @@ def test_booked_email_names_the_doctor_shows_ist_only_and_warns_to_arrive_early(
     detail = {"appointment_id": "a1", "patient_id": "p-1", "doctor_id": "d-9", "doctor_name": "Dr. Raju Kumar",
               "patient_name": "Asha Rao", "type_name": "Quick Consult", "starts_at_utc": "2026-11-30T08:45:00Z"}
     patient, doctor = consumer.plan(events.APPOINTMENT_BOOKED, detail)
-    assert patient.text == ("Your appointment with Dr. Raju Kumar (Quick Consult) is booked for Mon, 30 Nov 2026 "
-                            "at 02:15 PM IST. Please try to be there 30 minutes before your appointment time, or earlier.")
+    assert patient.subject == "Appointment confirmed"
+    lines = patient.text.splitlines()
+    assert lines[0] == "Hello Asha,"
+    assert "Your appointment is confirmed." in lines
+    assert any(l.strip() == "Doctor     : Dr. Raju Kumar" for l in lines)
+    assert any(l.strip() == "Visit type : Quick Consult" for l in lines)
+    assert any(l.strip() == "Date       : Mon, 30 Nov 2026" for l in lines)
+    assert any(l.strip() == "Time       : 02:15 PM IST" for l in lines)
+    assert "Important: Please try to be there 30 minutes before your appointment time, or earlier." in patient.text
     assert "UTC" not in patient.text and "a1" not in patient.text
-    assert "Asha Rao" in doctor.text and "02:15 PM IST" in doctor.text
+    assert doctor.text.splitlines()[0] == "Hello Dr. Raju Kumar,"
+    assert "Asha Rao has booked an appointment with you." in doctor.text and "02:15 PM IST" in doctor.text

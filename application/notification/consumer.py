@@ -37,18 +37,23 @@ IST = timezone(timedelta(hours=5, minutes=30))
 ARRIVE = "Please try to be there 30 minutes before your appointment time, or earlier."
 
 
-def _ist(value):
-    """'2026-11-30T08:45:00Z' -> 'Mon, 30 Nov 2026 at 02:15 PM IST' (always IST)."""
+def _ist_parts(value):
+    """'2026-11-30T08:45:00Z' -> ('Mon, 30 Nov 2026', '02:15 PM IST') (always IST)."""
     if not value:
-        return ""
+        return "", ""
     try:
         dt = datetime.fromisoformat(str(value).replace("Z", "+00:00").replace(" ", "T"))
         if dt.tzinfo is None:
             dt = dt.replace(tzinfo=timezone.utc)
         local = dt.astimezone(IST)
-        return f"{local.strftime('%a, %d %b %Y')} at {local.strftime('%I:%M %p')} IST"
+        return local.strftime("%a, %d %b %Y"), local.strftime("%I:%M %p") + " IST"
     except ValueError:
-        return str(value)
+        return str(value), ""
+
+
+def _ist(value):
+    day, clock = _ist_parts(value)
+    return f"{day} at {clock}" if clock else day
 
 
 def _when(detail):
@@ -66,46 +71,84 @@ def _patient(detail):
     return detail.get("patient_name") or "A patient"
 
 
+RULE = "-" * 34
+
+
+def _mail(greeting, headline, rows, note=None):
+    """Plain-text layout (SNS e-mail is text only): greeting, one headline, a small details block, an optional note."""
+    lines = [f"Hello {greeting}," if greeting else "Hello,", "", headline, "", RULE]
+    width = max((len(k) for k, v in rows if v), default=0)
+    lines += [f"  {k.ljust(width)} : {v}" for k, v in rows if v]
+    lines.append(RULE)
+    if note:
+        lines += ["", note]
+    lines += ["", "Thank you,", "MediSlot"]
+    return "\n".join(lines)
+
+
+def _details(detail, who="doctor", new_time=True):
+    day, clock = _ist_parts(detail.get("starts_at_utc"))
+    if who == "doctor":
+        first = ("Doctor", detail.get("doctor_name") or "your doctor")
+    else:
+        first = ("Patient", _patient(detail))
+    return [first, ("Visit type", detail.get("type_name")), ("Date", day), ("Time", clock)]
+
+
+def _first_name(person):
+    return (person or "").replace("Dr. ", "").split(" ")[0] or None
+
+
 def plan(detail_type, detail):
     """The notices that one event produces (pure function, unit-tested)."""
     appt = detail.get("appointment_id")
-    when = _when(detail)
+    me = _first_name(detail.get("patient_name"))
+    dr = detail.get("doctor_name")
     if detail_type == events.APPOINTMENT_BOOKED:
-        mine = f"Your appointment {_with(detail)} is booked for {when}. {ARRIVE}"
-        theirs = f"{_patient(detail)} has booked an appointment with you ({detail.get('type_name') or 'consultation'}) for {when}."
-        return [Notice(f"{appt}#BOOKED#{PATIENT}", PATIENT, detail_type, "Appointment booked", mine),
-                Notice(f"{appt}#BOOKED#{DOCTOR}", DOCTOR, detail_type, "New appointment", theirs)]
+        mine = _mail(me, "Your appointment is confirmed.", _details(detail), f"Important: {ARRIVE}")
+        theirs = _mail(dr, f"{_patient(detail)} has booked an appointment with you.", _details(detail, "patient"))
+        return [Notice(f"{appt}#BOOKED#{PATIENT}", PATIENT, detail_type, "Appointment confirmed", mine),
+                Notice(f"{appt}#BOOKED#{DOCTOR}", DOCTOR, detail_type, "New appointment booked", theirs)]
     if detail_type == events.APPOINTMENT_RESCHEDULED:
         n = detail.get("reschedule_count", 1)
-        mine = f"Your appointment {_with(detail)} was moved to {when}. {ARRIVE}"
-        theirs = f"{_patient(detail)} moved their appointment with you to {when}."
+        rows = _details(detail)
+        rows[2] = ("New date", rows[2][1])
+        rows[3] = ("New time", rows[3][1])
+        mine = _mail(me, "Your appointment has been moved to a new time.", rows, f"Important: {ARRIVE}")
+        rows2 = _details(detail, "patient")
+        rows2[2], rows2[3] = ("New date", rows2[2][1]), ("New time", rows2[3][1])
+        theirs = _mail(dr, f"{_patient(detail)} has moved their appointment with you.", rows2)
         return [Notice(f"{appt}#RESCHEDULED{n}#{PATIENT}", PATIENT, detail_type, "Appointment rescheduled", mine),
                 Notice(f"{appt}#RESCHEDULED{n}#{DOCTOR}", DOCTOR, detail_type, "Appointment rescheduled", theirs)]
     if detail_type == events.APPOINTMENT_CANCELLED:
         refund = detail.get("refund") or {}
-        money = f" Refund: {refund.get('amount')} ({refund.get('percentage')}%)." if refund else ""
-        at = f" on {when}" if when else ""
+        note = f"Refund: {refund.get('amount')} ({refund.get('percentage')}% of the fee)." if refund else None
         if detail.get("cancelled_by") == "doctor":
-            text = f"Your appointment {_with(detail)}{at} was cancelled by the doctor.{money}"
+            text = _mail(me, "Your appointment was cancelled by the doctor.", _details(detail), note)
             return [Notice(f"{appt}#CANCELLED#{PATIENT}", PATIENT, detail_type, "Appointment cancelled by the doctor", text)]
-        mine = f"Your appointment {_with(detail)}{at} was cancelled.{money}"
-        theirs = f"{_patient(detail)} cancelled their appointment with you{at}."
+        mine = _mail(me, "Your appointment has been cancelled.", _details(detail), note)
+        theirs = _mail(dr, f"{_patient(detail)} cancelled their appointment with you.", _details(detail, "patient"))
         return [Notice(f"{appt}#CANCELLED#{PATIENT}", PATIENT, detail_type, "Appointment cancelled", mine),
                 Notice(f"{appt}#CANCELLED#{DOCTOR}", DOCTOR, detail_type, "Appointment cancelled", theirs)]
     if detail_type == events.WAITLIST_OFFER_ISSUED:
         offer = detail.get("offer_id")
-        text = (f"A seat {_with(detail)} on {when} is being held for you for {detail.get('hold_minutes', 15)} minutes. "
-                "Open MediSlot and accept it before then, or it passes to the next patient.")
+        until_day, until = _ist_parts(detail.get("expires_at_utc"))
+        rows = _details(detail) + [("Held until", f"{until}" if until else "")]
+        text = _mail(me, "Good news - a seat has opened up and is being held for you.", rows,
+                     f"Important: open MediSlot and accept it within {detail.get('hold_minutes', 15)} minutes, "
+                     "or it will pass to the next patient.")
         return [Notice(f"{offer}#OFFER_ISSUED#{PATIENT}", PATIENT, detail_type, "A seat is held for you", text)]
     if detail_type == events.WAITLIST_OFFER_EXPIRED:
         offer = detail.get("offer_id")
-        return [Notice(f"{offer}#OFFER_EXPIRED#{PATIENT}", PATIENT, detail_type, "Your waitlist offer expired",
-                       f"Your held seat {_with(detail)} expired and was passed to the next patient.")]
+        text = _mail(me, "The seat that was held for you has expired and passed to the next patient.",
+                     [("Doctor", detail.get("doctor_name")), ("Visit type", detail.get("type_name"))],
+                     "You can join the waitlist again or choose another slot in MediSlot.")
+        return [Notice(f"{offer}#OFFER_EXPIRED#{PATIENT}", PATIENT, detail_type, "Your waitlist offer expired", text)]
     if detail_type == events.REMINDER_DUE:
         interval = str(detail.get("reminder_type") or "").upper()
         label = "24 hours" if interval == "24H" else "2 hours"
-        return [Notice(f"{appt}#REMINDER_{interval}#{PATIENT}", PATIENT, detail_type, f"Reminder: appointment in {label}",
-                       f"Reminder: your appointment {_with(detail)} is on {when}. {ARRIVE}")]
+        text = _mail(me, f"Reminder: your appointment is in about {label}.", _details(detail), f"Important: {ARRIVE}")
+        return [Notice(f"{appt}#REMINDER_{interval}#{PATIENT}", PATIENT, detail_type, f"Reminder: appointment in {label}", text)]
     return []
 
 

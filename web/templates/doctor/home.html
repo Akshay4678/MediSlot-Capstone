@@ -1,0 +1,45 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>Dr. {{ profile.first_name }} {{ profile.last_name }}</h1>
+<div class="grid cols-2">
+  <div class="card">
+    {% if profile.photo_url %}<img class="photo" src="{{ profile.photo_url }}" alt="Profile photo">{% else %}<div class="photo"></div>{% endif %}
+    <p><strong>{{ profile.specialisation_name }}</strong><br>{{ profile.hospital_name }}, {{ profile.hospital_city }}<br>
+    <span class="muted">Licence {{ profile.licence_number }} &middot; {{ profile.experience_years }} yrs &middot; {{ profile.timezone }}</span></p>
+    <a class="btn secondary" href="{{ url_for('doctor.profile') }}">Edit profile</a>
+  </div>
+  <div class="card">
+    <h2>Today ({{ today.date }})</h2>
+    {% if today.blackout %}<p><span class="tag blocked">Blackout - no appointments</span></p>{% endif %}
+    {% if today.slots %}
+      <p>{{ today.slots|length }} slot(s), {{ today.slots|sum(attribute='booked_count') }} booked.</p>
+    {% else %}<p class="muted">No slots today.</p>{% endif %}
+    <a class="btn" href="{{ url_for('doctor.schedule') }}">Open schedule</a>
+  </div>
+</div>
+
+<div class="card" id="todays-appointments">
+  <h2>Today's patients</h2>
+  {% set ns = namespace(rows=0) %}
+  {% for slot in today.slots %}{% for a in slot.appointments or [] %}
+    {% set ns.rows = ns.rows + 1 %}
+    <div class="patient-row">
+      <strong>{{ slot.start_time }}&ndash;{{ slot.end_time }}</strong>
+      <span>{{ a.patient_name }}</span>
+      {% if a.patient_phone %}<span class="muted small">{{ a.patient_phone }}</span>{% endif %}
+      <span class="tag">{{ a.status }}</span>
+      {% if a.can_mark_attendance %}
+      <form class="attendance" method="post" action="{{ url_for('doctor.attendance', appointment_id=a.appointment_id) }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="next" value="home">
+        <span class="tip" data-tip="Patient came. This is also the default: if you choose nothing before this slot ends, the patient is marked as attended."><button name="outcome" value="complete" class="secondary" type="submit">Attended</button></span>
+        <span class="tip" data-tip="Patient did not come. The fee is kept and the slot is closed."><button name="outcome" value="no-show" class="danger" type="submit" onclick="return confirm('Mark this patient as a no-show? The fee is kept and the slot is closed.');">No-show &ndash; close slot</button></span>
+      </form>
+      {% elif a.status == 'CONFIRMED' %}
+      <span class="attendance"><span class="tip" data-tip="Available only while this slot is running."><button class="secondary" type="button" disabled>Attended</button></span> <span class="tip" data-tip="Available only while this slot is running."><button class="danger" type="button" disabled>No-show &ndash; close slot</button></span></span>
+      {% endif %}
+    </div>
+  {% endfor %}{% endfor %}
+  {% if not ns.rows %}<p class="muted">No booked patients today.</p>{% endif %}
+</div>
+{% endblock %}

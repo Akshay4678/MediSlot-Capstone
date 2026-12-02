@@ -1,1 +1,1478 @@
+name: MediSlot AWS Deployment
 
+on:
+  push:
+    branches:
+      - master
+      - milestone-2-branch
+      - milestone-3-branch
+
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to deploy
+        required: true
+        type: choice
+        options:
+          - dev
+          - test
+          - prod
+        default: dev
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: medislot-deployment-${{ github.event.inputs.environment || 'dev' }}
+  cancel-in-progress: false
+
+jobs:
+  deploy-infrastructure:
+    name: Deploy MediSlot Infrastructure
+    runs-on: ubuntu-latest
+
+    # Allows environment-specific GitHub variables for dev, test, and prod.
+    environment:
+      name: ${{ github.event.inputs.environment || 'dev' }}
+
+    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/milestone-')
+
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      PROJECT_NAME: medislot
+      ENVIRONMENT_NAME: ${{ github.event.inputs.environment || 'dev' }}
+
+    steps:
+
+      # ==========================================
+      # STEP 1: Checkout repository
+      # ==========================================
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ==========================================
+      # STEP 2: Check deployment configuration
+      # ==========================================
+      - name: Check deployment configuration and files
+        shell: bash
+        env:
+          AWS_ROLE_ARN: ${{ secrets.AWS_ROLE_ARN }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${AWS_REGION:-}" || "${AWS_REGION}" == "None" ]]; then
+            echo "::error::Set the AWS_REGION repository variable."
+            exit 1
+          fi
+
+          if [[ -z "${AWS_ROLE_ARN:-}" ]]; then
+            echo "::error::Set the AWS_ROLE_ARN repository secret."
+            exit 1
+          fi
+
+          case "${ENVIRONMENT_NAME}" in
+            dev|test|prod) ;;
+            *)
+              echo "::error::Invalid environment: ${ENVIRONMENT_NAME}"
+              exit 1
+              ;;
+          esac
+
+          for template in \
+            infrastructure/cloudformation/network.yaml \
+            infrastructure/cloudformation/rds.yaml \
+            infrastructure/cloudformation/dynamodb.yaml \
+            infrastructure/cloudformation/booking-tables.yaml \
+            infrastructure/cloudformation/auth.yaml \
+            infrastructure/cloudformation/storage.yaml \
+            infrastructure/cloudformation/events.yaml \
+            infrastructure/cloudformation/workflow.yaml \
+            infrastructure/cloudformation/notifications.yaml \
+            infrastructure/cloudformation/observability.yaml \
+            infrastructure/cloudformation/doctor.yaml \
+            infrastructure/cloudformation/api.yaml \
+            infrastructure/cloudformation/web.yaml
+          do
+            if [[ ! -f "${template}" ]]; then
+              echo "::error::CloudFormation template not found: ${template}"
+              exit 1
+            fi
+          done
+
+          if [[ ! -d "application" ]]; then
+            echo "::error::The application/ directory was not found."
+            exit 1
+          fi
+
+          if [[ ! -f "requirements-auth.txt" ]]; then
+            echo "::error::requirements-auth.txt was not found."
+            exit 1
+          fi
+
+          echo "Project: ${PROJECT_NAME}"
+          echo "Environment: ${ENVIRONMENT_NAME}"
+          echo "Region: ${AWS_REGION}"
+          echo "Branch: ${GITHUB_REF_NAME}"
+
+      # ==========================================
+      # STEP 2B: Lint and unit tests gate the deployment
+      # ==========================================
+      - name: Set up Python for checks
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Lint and unit tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-dev.txt flake8 pytest
+          python -m flake8 application scripts web tests --select=E9,F --exclude=application/notification,application/patient,application/availability,application/refund,application/waitlist,application/doctor
+          python -m pytest tests/unit -q
+
+      # ==========================================
+      # STEP 3: Configure AWS credentials using OIDC
+      # ==========================================
+      - name: Configure AWS credentials with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: MediSlotGitHubActions
+
+      # ==========================================
+      # STEP 4: Verify AWS connection
+      # ==========================================
+      - name: Verify AWS identity
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws sts get-caller-identity
+
+      # ==========================================
+      # STEP 5: Validate CloudFormation templates
+      # ==========================================
+      - name: Validate CloudFormation templates
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for template in \
+            infrastructure/cloudformation/network.yaml \
+            infrastructure/cloudformation/rds.yaml \
+            infrastructure/cloudformation/dynamodb.yaml \
+            infrastructure/cloudformation/auth.yaml \
+            infrastructure/cloudformation/storage.yaml \
+            infrastructure/cloudformation/events.yaml \
+            infrastructure/cloudformation/workflow.yaml \
+            infrastructure/cloudformation/notifications.yaml \
+            infrastructure/cloudformation/observability.yaml \
+            infrastructure/cloudformation/doctor.yaml \
+            infrastructure/cloudformation/patient.yaml \
+            infrastructure/cloudformation/api.yaml \
+            infrastructure/cloudformation/web.yaml
+          do
+            echo "Validating ${template}"
+
+            aws cloudformation validate-template \
+              --template-body "file://${template}" \
+              --region "${AWS_REGION}" >/dev/null
+
+            echo "Validation passed: ${template}"
+          done
+
+      # ==========================================
+      # STEP 6: Deploy Network Stack
+      # ==========================================
+      - name: Deploy Network Stack
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          STACK_NAME="${PROJECT_NAME}-${ENVIRONMENT_NAME}-network"
+
+          echo "Deploying Network Stack: ${STACK_NAME}"
+
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/network.yaml \
+            --stack-name "${STACK_NAME}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --parameter-overrides \
+              "ProjectName=${PROJECT_NAME}" \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "EnableNatGateway=false" \
+              "EnableS3GatewayEndpoint=true" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+
+      # ==========================================
+      # STEP 7: Read Network Stack outputs for RDS
+      # ==========================================
+      - name: Read Network Stack Outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          STACK_NAME="${PROJECT_NAME}-${ENVIRONMENT_NAME}-network"
+
+          get_output() {
+            aws cloudformation describe-stacks \
+              --stack-name "${STACK_NAME}" \
+              --query "Stacks[0].Outputs[?OutputKey=='${1}'].OutputValue | [0]" \
+              --output text \
+              --region "${AWS_REGION}"
+          }
+
+          DB_SUBNET_1="$(get_output PrivateDbSubnet1Id)"
+          DB_SUBNET_2="$(get_output PrivateDbSubnet2Id)"
+          DB_SECURITY_GROUP_ID="$(get_output DatabaseSecurityGroupId)"
+
+          # Lambda VPC settings come from CloudFormation, not GitHub variables.
+          LAMBDA_SUBNET_1_ID="$(get_output PrivateAppSubnet1Id)"
+          LAMBDA_SUBNET_2_ID="$(get_output PrivateAppSubnet2Id)"
+          LAMBDA_SECURITY_GROUP_ID="$(get_output AppSecurityGroupId)"
+
+          for name in DB_SUBNET_1 DB_SUBNET_2 DB_SECURITY_GROUP_ID LAMBDA_SUBNET_1_ID LAMBDA_SUBNET_2_ID LAMBDA_SECURITY_GROUP_ID; do
+            value="${!name}"
+
+            if [[ -z "${value}" || "${value}" == "None" ]]; then
+              echo "::error::Required network output '${name}' is missing."
+              exit 1
+            fi
+          done
+
+          {
+            echo "DB_SUBNET_1=${DB_SUBNET_1}"
+            echo "DB_SUBNET_2=${DB_SUBNET_2}"
+            echo "DB_SECURITY_GROUP_ID=${DB_SECURITY_GROUP_ID}"
+            echo "LAMBDA_SUBNET_1_ID=${LAMBDA_SUBNET_1_ID}"
+            echo "LAMBDA_SUBNET_2_ID=${LAMBDA_SUBNET_2_ID}"
+            echo "LAMBDA_SECURITY_GROUP_ID=${LAMBDA_SECURITY_GROUP_ID}"
+          } >> "${GITHUB_ENV}"
+
+          echo "Database network configuration loaded."
+
+      # ==========================================
+      # STEP 8: Remove the superseded standalone eventbridge and sns stacks
+      # Milestone 6 replaced them with the events and notifications stacks. If an earlier run created the old
+      # ones, the pipeline deletes them (no manual console work).
+      # ==========================================
+      - name: Remove superseded notification stacks
+        shell: bash
+        run: |
+          set -euo pipefail
+          for suffix in eventbridge sns; do
+            STACK="${PROJECT_NAME}-${ENVIRONMENT_NAME}-${suffix}"
+            if aws cloudformation describe-stacks --stack-name "${STACK}" --region "${AWS_REGION}" >/dev/null 2>&1; then
+              echo "Deleting ${STACK}"
+              aws cloudformation delete-stack --stack-name "${STACK}" --region "${AWS_REGION}"
+              aws cloudformation wait stack-delete-complete --stack-name "${STACK}" --region "${AWS_REGION}"
+            else
+              echo "${STACK} does not exist; nothing to remove."
+            fi
+          done
+
+      # ==========================================
+      # STEP 8: Deploy RDS and Data Stack
+      # ==========================================
+      - name: Deploy RDS and Data Stack
+        shell: bash
+        env:
+          DB_USERNAME_INPUT: ${{ vars.MEDISLOT_DB_USERNAME }}
+          RESTORE_SNAPSHOT_VAR: ${{ vars.MEDISLOT_RESTORE_SNAPSHOT }}
+        run: |
+          set -euo pipefail
+
+          STACK_NAME="${PROJECT_NAME}-${ENVIRONMENT_NAME}-data"
+
+          # A previous update that failed leaves the stack rolling back. Wait for that to finish; if the rollback
+          # itself failed (a resource that was deleted by hand), tell CloudFormation to continue.
+          for _ in $(seq 1 60); do
+            STATE="$(aws cloudformation describe-stacks --stack-name "${STACK_NAME}" --region "${AWS_REGION}" \
+              --query 'Stacks[0].StackStatus' --output text 2>/dev/null || echo NONE)"
+            case "${STATE}" in
+              UPDATE_ROLLBACK_IN_PROGRESS|UPDATE_ROLLBACK_COMPLETE_CLEANUP_IN_PROGRESS|UPDATE_IN_PROGRESS)
+                echo "${STACK_NAME} is ${STATE}; waiting 20s ..."; sleep 20 ;;
+              UPDATE_ROLLBACK_FAILED)
+                echo "::warning::${STACK_NAME} is UPDATE_ROLLBACK_FAILED; continuing the rollback."
+                aws cloudformation continue-update-rollback --stack-name "${STACK_NAME}" --region "${AWS_REGION}" || true
+                sleep 20 ;;
+              *) break ;;
+            esac
+          done
+
+          DB_USERNAME="${DB_USERNAME_INPUT:-medislot_admin}"
+          DB_NAME="medislot"
+
+          if [[ "${ENVIRONMENT_NAME}" == "prod" ]]; then
+            DELETION_PROTECTION=true
+          else
+            DELETION_PROTECTION=false
+          fi
+
+          # ---- Keep the data when the stacks were deleted and are being created again ----
+          # Deleting this stack takes a final snapshot of the database (DeletionPolicy: Snapshot).
+          # On a brand-new stack we restore the newest snapshot instead of creating an empty database.
+          # On an existing stack we pass back the value it already has: changing it would replace the DB.
+          SNAPSHOT_ID=""
+          if EXISTING_SNAPSHOT="$(aws cloudformation describe-stacks \
+                --stack-name "${STACK_NAME}" --region "${AWS_REGION}" \
+                --query "Stacks[0].Parameters[?ParameterKey=='DBSnapshotIdentifier'].ParameterValue | [0]" \
+                --output text 2>/dev/null)"; then
+            [[ "${EXISTING_SNAPSHOT}" == "None" ]] && EXISTING_SNAPSHOT=""
+            SNAPSHOT_ID="${EXISTING_SNAPSHOT}"
+            echo "Data stack already exists; keeping its database (snapshot parameter: '${SNAPSHOT_ID}')."
+          elif [[ "${RESTORE_SNAPSHOT_VAR}" == "none" ]]; then
+            echo "MEDISLOT_RESTORE_SNAPSHOT=none: creating an EMPTY database on purpose."
+          elif [[ -n "${RESTORE_SNAPSHOT_VAR}" ]]; then
+            SNAPSHOT_ID="${RESTORE_SNAPSHOT_VAR}"
+            echo "Restoring the database from snapshot ${SNAPSHOT_ID} (MEDISLOT_RESTORE_SNAPSHOT)."
+          else
+            STACK_PREFIX="$(echo "${STACK_NAME}" | tr 'A-Z' 'a-z')"
+            BACKUP_PREFIX="${PROJECT_NAME}-${ENVIRONMENT_NAME}-backup-"
+            if SNAPSHOT_ID="$(aws rds describe-db-snapshots --snapshot-type manual --region "${AWS_REGION}" \
+                  --query "reverse(sort_by(DBSnapshots[?Status=='available' && (starts_with(DBSnapshotIdentifier, '${STACK_PREFIX}') || starts_with(DBSnapshotIdentifier, '${BACKUP_PREFIX}'))], &SnapshotCreateTime))[0].DBSnapshotIdentifier" \
+                  --output text)"; then
+              [[ "${SNAPSHOT_ID}" == "None" ]] && SNAPSHOT_ID=""
+            else
+              echo "::warning::Could not list RDS snapshots (the deploy role needs rds:DescribeDBSnapshots). A new EMPTY database will be created."
+              SNAPSHOT_ID=""
+            fi
+            if [[ -n "${SNAPSHOT_ID}" ]]; then
+              echo "New data stack: restoring the database from the newest snapshot ${SNAPSHOT_ID}."
+            else
+              echo "New data stack and no snapshot found: creating an empty database."
+            fi
+          fi
+
+          echo "Deploying Data Stack: ${STACK_NAME}"
+
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/rds.yaml \
+            --stack-name "${STACK_NAME}" \
+            --parameter-overrides \
+              "ProjectName=${PROJECT_NAME}" \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "PrivateDbSubnet1Id=${DB_SUBNET_1}" \
+              "PrivateDbSubnet2Id=${DB_SUBNET_2}" \
+              "DatabaseSecurityGroupId=${DB_SECURITY_GROUP_ID}" \
+              "DBName=${DB_NAME}" \
+              "DBUsername=${DB_USERNAME}" \
+              "EnableDeletionProtection=${DELETION_PROTECTION}" \
+              "DBSnapshotIdentifier=${SNAPSHOT_ID}" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+
+
+      # ==========================================
+      # STEP 8A: Deploy Authentication DynamoDB Tables
+      # ==========================================
+      - name: Deploy Authentication DynamoDB Tables
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          STACK_NAME="${PROJECT_NAME}-${ENVIRONMENT_NAME}-dynamodb"
+
+          # If a token table was deleted by hand, CloudFormation would not re-create it and every login
+          # would fail with HTTP 500. This re-creates the (tiny) stack in that case.
+          bash scripts/ensure_dynamodb_stack.sh "${STACK_NAME}" "${AWS_REGION}"
+
+          echo "Deploying DynamoDB Stack: ${STACK_NAME}"
+
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/dynamodb.yaml \
+            --stack-name "${STACK_NAME}" \
+            --parameter-overrides \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+
+          echo "Authentication DynamoDB tables deployed."
+
+      - name: Deploy Booking Tables
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          STACK_NAME="${PROJECT_NAME}-${ENVIRONMENT_NAME}-booking"
+
+          # If a booking table was deleted by hand, CloudFormation would not re-create it and every booking
+          # would fail with HTTP 500 (ResourceNotFoundException). This re-creates the (tiny) stack in that case.
+          bash scripts/ensure_dynamodb_stack.sh "${STACK_NAME}" "${AWS_REGION}"
+
+          echo "Deploying Booking Tables Stack: ${STACK_NAME}"
+
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/booking-tables.yaml \
+            --stack-name "${STACK_NAME}" \
+            --parameter-overrides \
+              "ProjectName=${PROJECT_NAME}" \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+
+      # ==========================================
+      # STEP 9: Read deployment bucket from Data Stack
+      # ==========================================
+      - name: Read Lambda artifacts bucket from Data Stack
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          STACK_NAME="${PROJECT_NAME}-${ENVIRONMENT_NAME}-data"
+
+          LAMBDA_ARTIFACTS_BUCKET="$(aws cloudformation describe-stacks \
+            --stack-name "${STACK_NAME}" \
+            --query "Stacks[0].Outputs[?OutputKey=='ArtifactsBucketName'].OutputValue | [0]" \
+            --output text \
+            --region "${AWS_REGION}")"
+
+          if [[ -z "${LAMBDA_ARTIFACTS_BUCKET}" || "${LAMBDA_ARTIFACTS_BUCKET}" == "None" ]]; then
+            echo "::error::ArtifactsBucketName output was not found in ${STACK_NAME}."
+            exit 1
+          fi
+
+          # Ensure the bucket exists and the current role can access it.
+          aws s3api head-bucket \
+            --bucket "${LAMBDA_ARTIFACTS_BUCKET}" \
+            --region "${AWS_REGION}"
+
+          # Read database connection outputs required by api.yaml.
+          DB_HOST="$(aws cloudformation describe-stacks \
+            --stack-name "${STACK_NAME}" \
+            --query "Stacks[0].Outputs[?OutputKey=='DBEndpointAddress'].OutputValue | [0]" \
+            --output text \
+            --region "${AWS_REGION}")"
+
+          DB_NAME="$(aws cloudformation describe-stacks \
+            --stack-name "${STACK_NAME}" \
+            --query "Stacks[0].Outputs[?OutputKey=='DBName'].OutputValue | [0]" \
+            --output text \
+            --region "${AWS_REGION}")"
+
+          DB_SECRET_ARN="$(aws cloudformation describe-stacks \
+            --stack-name "${STACK_NAME}" \
+            --query "Stacks[0].Outputs[?OutputKey=='DBSecretArn'].OutputValue | [0]" \
+            --output text \
+            --region "${AWS_REGION}")"
+
+          # Booking tables (Milestone 5) live in their own small stack.
+          BOOKING_STACK="${PROJECT_NAME}-${ENVIRONMENT_NAME}-booking"
+          for pair in IDEMPOTENCY_TABLE_NAME:IdempotencyTableName SLOT_CAPACITY_TABLE_NAME:SlotCapacityTableName \
+                    WAITLIST_TABLE_NAME:WaitlistTableName HOLD_OFFERS_TABLE_NAME:HoldOffersTableName \
+                    DISPATCH_LOG_TABLE_NAME:DispatchLogTableName; do
+            value="$(aws cloudformation describe-stacks \
+              --stack-name "${BOOKING_STACK}" \
+              --query "Stacks[0].Outputs[?OutputKey=='${pair#*:}'].OutputValue | [0]" \
+              --output text \
+              --region "${AWS_REGION}")"
+            printf -v "${pair%%:*}" '%s' "${value}"
+          done
+
+          # Read authentication state table names from the DynamoDB stack.
+          AUTH_DDB_STACK="${PROJECT_NAME}-${ENVIRONMENT_NAME}-dynamodb"
+
+          REFRESH_TOKEN_TABLE_NAME="$(aws cloudformation describe-stacks \
+            --stack-name "${AUTH_DDB_STACK}" \
+            --query "Stacks[0].Outputs[?OutputKey=='RefreshTokenTableName'].OutputValue | [0]" \
+            --output text \
+            --region "${AWS_REGION}")"
+
+          TOKEN_ACTIVELIST_TABLE_NAME="$(aws cloudformation describe-stacks \
+            --stack-name "${AUTH_DDB_STACK}" \
+            --query "Stacks[0].Outputs[?OutputKey=='TokenActiveListTableName'].OutputValue | [0]" \
+            --output text \
+            --region "${AWS_REGION}")"
+
+          for name in DB_HOST DB_NAME DB_SECRET_ARN IDEMPOTENCY_TABLE_NAME SLOT_CAPACITY_TABLE_NAME WAITLIST_TABLE_NAME HOLD_OFFERS_TABLE_NAME DISPATCH_LOG_TABLE_NAME REFRESH_TOKEN_TABLE_NAME TOKEN_ACTIVELIST_TABLE_NAME; do
+            value="${!name}"
+            if [[ -z "${value}" || "${value}" == "None" ]]; then
+              echo "::error::Required Data Stack output '${name}' is missing from ${STACK_NAME}."
+              exit 1
+            fi
+          done
+
+          {
+            echo "LAMBDA_ARTIFACTS_BUCKET=${LAMBDA_ARTIFACTS_BUCKET}"
+            echo "DB_HOST=${DB_HOST}"
+            echo "DB_NAME=${DB_NAME}"
+            echo "DB_SECRET_ARN=${DB_SECRET_ARN}"
+            echo "IDEMPOTENCY_TABLE_NAME=${IDEMPOTENCY_TABLE_NAME}"
+            echo "SLOT_CAPACITY_TABLE_NAME=${SLOT_CAPACITY_TABLE_NAME}"
+            echo "WAITLIST_TABLE_NAME=${WAITLIST_TABLE_NAME}"
+            echo "HOLD_OFFERS_TABLE_NAME=${HOLD_OFFERS_TABLE_NAME}"
+            echo "DISPATCH_LOG_TABLE_NAME=${DISPATCH_LOG_TABLE_NAME}"
+            echo "REFRESH_TOKEN_TABLE_NAME=${REFRESH_TOKEN_TABLE_NAME}"
+            echo "TOKEN_ACTIVELIST_TABLE_NAME=${TOKEN_ACTIVELIST_TABLE_NAME}"
+          } >> "${GITHUB_ENV}"
+
+          echo "Using artifacts bucket from Data Stack: ${LAMBDA_ARTIFACTS_BUCKET}"
+          echo "Database connection outputs loaded from Data Stack."
+
+      # ==========================================
+      # STEP 9A: Create/update SSM Parameter Store values
+      # ==========================================
+      - name: Configure Systems Manager Parameter Store
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          JWT_PARAMETER="/${PROJECT_NAME}/${ENVIRONMENT_NAME}/auth/jwt-secret"
+          DB_HOST_PARAMETER="/${PROJECT_NAME}/${ENVIRONMENT_NAME}/database/host"
+          DB_SECRET_ARN_PARAMETER="/${PROJECT_NAME}/${ENVIRONMENT_NAME}/database/secret-arn"
+          DB_NAME_PARAMETER="/${PROJECT_NAME}/${ENVIRONMENT_NAME}/database/name"
+
+          echo "Configuring non-secret database parameters in SSM Parameter Store..."
+
+          aws ssm put-parameter \
+            --name "${DB_HOST_PARAMETER}" \
+            --type String \
+            --value "${DB_HOST}" \
+            --overwrite \
+            --region "${AWS_REGION}" >/dev/null
+
+          aws ssm put-parameter \
+            --name "${DB_SECRET_ARN_PARAMETER}" \
+            --type String \
+            --value "${DB_SECRET_ARN}" \
+            --overwrite \
+            --region "${AWS_REGION}" >/dev/null
+
+          aws ssm put-parameter \
+            --name "${DB_NAME_PARAMETER}" \
+            --type String \
+            --value "${DB_NAME}" \
+            --overwrite \
+            --region "${AWS_REGION}" >/dev/null
+
+          # Preserve an existing JWT secret so deployments do not invalidate
+          # tokens. Create it only when the parameter does not yet exist.
+          if aws ssm get-parameter \
+              --name "${JWT_PARAMETER}" \
+              --region "${AWS_REGION}" >/dev/null 2>&1; then
+            echo "JWT secret already exists; preserving the existing value."
+          else
+            # Generate a strong secret only on first deployment. The parameter
+            # is preserved on later deployments so existing JWTs remain valid.
+            JWT_SECRET_GENERATED="$(openssl rand -hex 32)"
+
+            aws ssm put-parameter \
+              --name "${JWT_PARAMETER}" \
+              --type SecureString \
+              --value "${JWT_SECRET_GENERATED}" \
+              --description "MediSlot ${ENVIRONMENT_NAME} JWT signing secret" \
+              --region "${AWS_REGION}" >/dev/null
+
+            unset JWT_SECRET_GENERATED
+            echo "Created JWT SecureString parameter using a generated secret."
+          fi
+
+          # Settings and business rules: created once, never overwritten, so they can be
+          # changed in Parameter Store without a code change or a deployment.
+          put_if_missing() {
+            if ! aws ssm get-parameter --name "$1" --region "${AWS_REGION}" >/dev/null 2>&1; then
+              aws ssm put-parameter --name "$1" --type String --value "$2" --region "${AWS_REGION}" >/dev/null
+              echo "Created $1"
+            fi
+          }
+          P="/${PROJECT_NAME}/${ENVIRONMENT_NAME}"
+          put_if_missing "${P}/auth/access-token-ttl-seconds" 900
+          put_if_missing "${P}/auth/refresh-token-ttl-seconds" 43200
+          put_if_missing "${P}/auth/bcrypt-work-factor" 12
+          put_if_missing "${P}/rules/quick-consult-minutes" 15
+          put_if_missing "${P}/rules/standard-consult-minutes" 30
+          put_if_missing "${P}/rules/detailed-consult-minutes" 60
+          put_if_missing "${P}/rules/health-camp-minutes" 60
+          put_if_missing "${P}/rules/health-camp-min-capacity" 2
+          put_if_missing "${P}/rules/health-camp-max-capacity" 10
+          put_if_missing "${P}/rules/booking-window-days" 30
+          put_if_missing "${P}/rules/photo-max-bytes" 5242880
+          put_if_missing "${P}/rules/idempotency-ttl-hours" 24
+          put_if_missing "${P}/rules/waitlist-max-size" 5
+          put_if_missing "${P}/rules/hold-offer-minutes" 15
+          put_if_missing "${P}/rules/max-reschedules" 2
+          put_if_missing "${P}/rules/min-reschedule-hours" 6
+          put_if_missing "${P}/rules/refund-full-hours" 48
+          put_if_missing "${P}/rules/refund-75-hours" 24
+          put_if_missing "${P}/rules/refund-50-hours" 6
+          put_if_missing "${P}/rules/booking-max-attempts" 6
+          put_if_missing "${P}/rules/booking-backoff-ms" 25
+          if ! aws ssm get-parameter --name "${P}/web/flask-secret-key" --region "${AWS_REGION}" >/dev/null 2>&1; then
+            aws ssm put-parameter --name "${P}/web/flask-secret-key" --type SecureString \
+              --value "$(openssl rand -hex 32)" --region "${AWS_REGION}" >/dev/null
+            echo "Created web session secret (value not printed)."
+          fi
+          echo "SSM Parameter Store configuration completed."
+          echo "JWT secret value was not printed."
+
+      # ==========================================
+      # STEP 9B: Storage stack (private photo bucket)
+      # ==========================================
+      - name: Deploy Storage Stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/storage.yaml \
+            --stack-name "${PROJECT_NAME}-${ENVIRONMENT_NAME}-storage" \
+            --parameter-overrides "ProjectName=${PROJECT_NAME}" "EnvironmentName=${ENVIRONMENT_NAME}" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+          PHOTO_BUCKET="$(aws cloudformation describe-stacks \
+            --stack-name "${PROJECT_NAME}-${ENVIRONMENT_NAME}-storage" \
+            --query "Stacks[0].Outputs[?OutputKey=='PhotoBucketName'].OutputValue | [0]" \
+            --output text --region "${AWS_REGION}")"
+          echo "PHOTO_BUCKET=${PHOTO_BUCKET}" >> "${GITHUB_ENV}"
+
+      # ==========================================
+      # STEP 11: Package Python Lambda code
+      # ==========================================
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Package Lambda code
+        shell: bash
+        run: |
+          set -euo pipefail
+          PACKAGE_DIR="${RUNNER_TEMP}/lambda-package"
+          ZIP_FILE="${RUNNER_TEMP}/medislot-lambda.zip"
+          rm -rf "${PACKAGE_DIR}" "${ZIP_FILE}"
+          mkdir -p "${PACKAGE_DIR}"
+
+          # Lambda runs Linux x86_64 / Python 3.12: install matching binary wheels
+          # (bcrypt has a compiled extension).
+          python -m pip install --requirement requirements-auth.txt --target "${PACKAGE_DIR}" \
+            --platform manylinux2014_x86_64 --platform manylinux_2_28_x86_64 \
+            --implementation cp --python-version 3.12 --only-binary=:all: --upgrade
+
+          # The whole application package is shipped; each Lambda selects its own handler.
+          cp -r application "${PACKAGE_DIR}/application"
+          find "${PACKAGE_DIR}" -name '__pycache__' -type d -prune -exec rm -rf {} +
+
+          ( cd "${PACKAGE_DIR}" && zip -qr "${ZIP_FILE}" . -x '*.pyc' )
+          test -s "${ZIP_FILE}"
+          echo "Lambda package created: $(du -h "${ZIP_FILE}" | cut -f1)"
+
+      # ==========================================
+      # STEP 12: Upload Lambda ZIP to S3
+      # ==========================================
+      - name: Upload Lambda package to S3
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ZIP_FILE="${RUNNER_TEMP}/medislot-lambda.zip"
+
+          S3_KEY="lambda/${ENVIRONMENT_NAME}/${GITHUB_SHA}/medislot-lambda.zip"
+
+          echo "Uploading Lambda package..."
+
+          aws s3 cp \
+            "${ZIP_FILE}" \
+            "s3://${LAMBDA_ARTIFACTS_BUCKET}/${S3_KEY}" \
+            --region "${AWS_REGION}"
+
+          {
+            echo "LAMBDA_CODE_S3_BUCKET=${LAMBDA_ARTIFACTS_BUCKET}"
+            echo "LAMBDA_CODE_S3_KEY=${S3_KEY}"
+          } >> "${GITHUB_ENV}"
+
+          echo "Lambda package uploaded."
+          echo "S3 key: ${S3_KEY}"
+
+      # ==========================================
+      # STEP 12A0: Appointment event bus (Milestone 5)
+      # ==========================================
+      - name: Deploy Appointment Events Stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          STACK="${PROJECT_NAME}-${ENVIRONMENT_NAME}-events"
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/events.yaml \
+            --stack-name "${STACK}" \
+            --parameter-overrides \
+              "ProjectName=${PROJECT_NAME}" \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+          EVENT_BUS_NAME="$(aws cloudformation describe-stacks --stack-name "${STACK}" \
+            --query "Stacks[0].Outputs[?OutputKey=='EventBusName'].OutputValue | [0]" --output text --region "${AWS_REGION}")"
+          if [[ -z "${EVENT_BUS_NAME}" || "${EVENT_BUS_NAME}" == "None" ]]; then
+            echo "::error::The events stack did not return EventBusName."
+            exit 1
+          fi
+          echo "EVENT_BUS_NAME=${EVENT_BUS_NAME}" >> "${GITHUB_ENV}"
+
+      # ==========================================
+      # STEP 12A1: Reschedule saga (Step Functions state machine, Milestone 6)
+      # ==========================================
+      - name: Deploy Reschedule Workflow Stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          STACK="${PROJECT_NAME}-${ENVIRONMENT_NAME}-workflow"
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/workflow.yaml \
+            --stack-name "${STACK}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --parameter-overrides \
+              "ProjectName=${PROJECT_NAME}" \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "LambdaCodeS3Bucket=${LAMBDA_CODE_S3_BUCKET}" \
+              "LambdaCodeS3Key=${LAMBDA_CODE_S3_KEY}" \
+              "LambdaSubnetIds=${LAMBDA_SUBNET_1_ID},${LAMBDA_SUBNET_2_ID}" \
+              "LambdaSecurityGroupId=${LAMBDA_SECURITY_GROUP_ID}" \
+              "DatabaseSecretArn=${DB_SECRET_ARN}" \
+              "DatabaseHost=${DB_HOST}" \
+              "DatabaseName=${DB_NAME}" \
+              "SlotCapacityTableName=${SLOT_CAPACITY_TABLE_NAME}" \
+              "IdempotencyTableName=${IDEMPOTENCY_TABLE_NAME}" \
+              "WaitlistTableName=${WAITLIST_TABLE_NAME}" \
+              "HoldOffersTableName=${HOLD_OFFERS_TABLE_NAME}" \
+              "EventBusName=${EVENT_BUS_NAME}" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+          ARN="$(aws cloudformation describe-stacks --stack-name "${STACK}" \
+            --query "Stacks[0].Outputs[?OutputKey=='RescheduleStateMachineArn'].OutputValue | [0]" --output text --region "${AWS_REGION}")"
+          if [[ -z "${ARN}" || "${ARN}" == "None" ]]; then
+            echo "::error::The workflow stack did not return RescheduleStateMachineArn."
+            exit 1
+          fi
+          echo "RESCHEDULE_STATE_MACHINE_ARN=${ARN}" >> "${GITHUB_ENV}"
+
+      # ==========================================
+      # STEP 12A2: Notifications, queues and background jobs (Milestone 6)
+      # ==========================================
+      - name: Deploy Notifications and Jobs Stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/notifications.yaml \
+            --stack-name "${PROJECT_NAME}-${ENVIRONMENT_NAME}-notifications" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --parameter-overrides \
+              "ProjectName=${PROJECT_NAME}" \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "LambdaCodeS3Bucket=${LAMBDA_CODE_S3_BUCKET}" \
+              "LambdaCodeS3Key=${LAMBDA_CODE_S3_KEY}" \
+              "LambdaSubnetIds=${LAMBDA_SUBNET_1_ID},${LAMBDA_SUBNET_2_ID}" \
+              "LambdaSecurityGroupId=${LAMBDA_SECURITY_GROUP_ID}" \
+              "DatabaseSecretArn=${DB_SECRET_ARN}" \
+              "DatabaseHost=${DB_HOST}" \
+              "DatabaseName=${DB_NAME}" \
+              "SlotCapacityTableName=${SLOT_CAPACITY_TABLE_NAME}" \
+              "IdempotencyTableName=${IDEMPOTENCY_TABLE_NAME}" \
+              "WaitlistTableName=${WAITLIST_TABLE_NAME}" \
+              "HoldOffersTableName=${HOLD_OFFERS_TABLE_NAME}" \
+              "EventBusName=${EVENT_BUS_NAME}" \
+              "DispatchLogTableName=${DISPATCH_LOG_TABLE_NAME}" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+          for pair in PATIENT_TOPIC_ARN:PatientTopicArn DOCTOR_TOPIC_ARN:DoctorTopicArn; do
+            value="$(aws cloudformation describe-stacks --stack-name "${PROJECT_NAME}-${ENVIRONMENT_NAME}-notifications" \
+              --query "Stacks[0].Outputs[?OutputKey=='${pair#*:}'].OutputValue | [0]" --output text --region "${AWS_REGION}")"
+            if [[ -z "${value}" || "${value}" == "None" ]]; then
+              echo "::error::The notifications stack did not return ${pair#*:}."
+              exit 1
+            fi
+            echo "${pair%%:*}=${value}" >> "${GITHUB_ENV}"
+          done
+
+      # ==========================================
+      # STEP 12B: Doctor domain stack (doctor API Lambda, slot materialiser, daily schedule)
+      # ==========================================
+      - name: Deploy Doctor Domain Stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/doctor.yaml \
+            --stack-name "${PROJECT_NAME}-${ENVIRONMENT_NAME}-doctor" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --parameter-overrides \
+              "SlotCapacityTableName=${SLOT_CAPACITY_TABLE_NAME}" \
+              "IdempotencyTableName=${IDEMPOTENCY_TABLE_NAME}" \
+              "EventBusName=${EVENT_BUS_NAME}" \
+              "PatientTopicArn=${PATIENT_TOPIC_ARN}" \
+              "DoctorTopicArn=${DOCTOR_TOPIC_ARN}" \
+              "WaitlistTableName=${WAITLIST_TABLE_NAME}" \
+              "HoldOffersTableName=${HOLD_OFFERS_TABLE_NAME}" \
+              "ProjectName=${PROJECT_NAME}" \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "LambdaCodeS3Bucket=${LAMBDA_CODE_S3_BUCKET}" \
+              "LambdaCodeS3Key=${LAMBDA_CODE_S3_KEY}" \
+              "LambdaSubnetIds=${LAMBDA_SUBNET_1_ID},${LAMBDA_SUBNET_2_ID}" \
+              "LambdaSecurityGroupId=${LAMBDA_SECURITY_GROUP_ID}" \
+              "DatabaseSecretArn=${DB_SECRET_ARN}" \
+              "DatabaseHost=${DB_HOST}" \
+              "DatabaseName=${DB_NAME}" \
+              "PhotoBucketName=${PHOTO_BUCKET}" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+
+      # ==========================================
+      # STEP 12C: Patient domain stack (Milestone 4)
+      # ==========================================
+      - name: Deploy Patient Domain Stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/patient.yaml \
+            --stack-name "${PROJECT_NAME}-${ENVIRONMENT_NAME}-patient" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --parameter-overrides \
+              "SlotCapacityTableName=${SLOT_CAPACITY_TABLE_NAME}" \
+              "IdempotencyTableName=${IDEMPOTENCY_TABLE_NAME}" \
+              "EventBusName=${EVENT_BUS_NAME}" \
+              "PatientTopicArn=${PATIENT_TOPIC_ARN}" \
+              "DoctorTopicArn=${DOCTOR_TOPIC_ARN}" \
+              "WaitlistTableName=${WAITLIST_TABLE_NAME}" \
+              "HoldOffersTableName=${HOLD_OFFERS_TABLE_NAME}" \
+              "RescheduleStateMachineArn=${RESCHEDULE_STATE_MACHINE_ARN}" \
+              "ProjectName=${PROJECT_NAME}" \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "LambdaCodeS3Bucket=${LAMBDA_CODE_S3_BUCKET}" \
+              "LambdaCodeS3Key=${LAMBDA_CODE_S3_KEY}" \
+              "LambdaSubnetIds=${LAMBDA_SUBNET_1_ID},${LAMBDA_SUBNET_2_ID}" \
+              "LambdaSecurityGroupId=${LAMBDA_SECURITY_GROUP_ID}" \
+              "DatabaseSecretArn=${DB_SECRET_ARN}" \
+              "DatabaseHost=${DB_HOST}" \
+              "DatabaseName=${DB_NAME}" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+
+      # ==========================================
+      # Authentication stack, FIRST deployment only (fresh account).
+      # The API stack imports this stack's role exports, so on a brand-new account it must exist
+      # before the API stack. On later runs it is updated AFTER the API stack (see below).
+      # ==========================================
+      - name: Deploy Authentication Stack (first deployment only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          STACK_NAME="${PROJECT_NAME}-${ENVIRONMENT_NAME}-auth"
+          if aws cloudformation describe-stacks --stack-name "${STACK_NAME}" --region "${AWS_REGION}" >/dev/null 2>&1; then
+            echo "${STACK_NAME} already exists; it is updated after the API stack."
+            exit 0
+          fi
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/auth.yaml \
+            --stack-name "${STACK_NAME}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --parameter-overrides \
+              "ProjectName=${PROJECT_NAME}" \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "RefreshTokenTableName=${REFRESH_TOKEN_TABLE_NAME}" \
+              "TokenActiveListTableName=${TOKEN_ACTIVELIST_TABLE_NAME}" \
+              "PatientTopicArn=${PATIENT_TOPIC_ARN}" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+
+      # ==========================================
+      # Wait until the existing Authentication stack has finished rollback.
+      # Its existing exports must remain available while the API stack is updated.
+      # ==========================================
+      - name: Wait for Authentication Stack to become stable
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          STACK_NAME="${PROJECT_NAME}-${ENVIRONMENT_NAME}-auth"
+          echo "Waiting for ${STACK_NAME} to finish any in-progress operation..."
+
+          for attempt in $(seq 1 120); do
+            STATUS="$(aws cloudformation describe-stacks \
+              --stack-name "${STACK_NAME}" \
+              --query 'Stacks[0].StackStatus' \
+              --output text \
+              --region "${AWS_REGION}")"
+
+            echo "Authentication stack status: ${STATUS}"
+
+            case "${STATUS}" in
+              CREATE_COMPLETE|UPDATE_COMPLETE|UPDATE_ROLLBACK_COMPLETE)
+                echo "Authentication stack is stable."
+                exit 0
+                ;;
+              *_IN_PROGRESS)
+                sleep 15
+                ;;
+              *)
+                echo "::error::Authentication stack is in unexpected state: ${STATUS}"
+                exit 1
+                ;;
+            esac
+          done
+
+          echo "::error::Timed out waiting for Authentication stack to become stable."
+          exit 1
+
+      # ==========================================
+      # STEP 13: Deploy API Gateway and Lambda Stack
+      # ==========================================
+      - name: Deploy API and Lambda Stack
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          STACK_NAME="${PROJECT_NAME}-${ENVIRONMENT_NAME}-api"
+
+          echo "Deploying API Stack: ${STACK_NAME}"
+
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/api.yaml \
+            --stack-name "${STACK_NAME}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --parameter-overrides \
+              "ProjectName=${PROJECT_NAME}" \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "LambdaCodeS3Bucket=${LAMBDA_CODE_S3_BUCKET}" \
+              "LambdaCodeS3Key=${LAMBDA_CODE_S3_KEY}" \
+              "LambdaSubnetIds=${LAMBDA_SUBNET_1_ID},${LAMBDA_SUBNET_2_ID}" \
+              "LambdaSecurityGroupId=${LAMBDA_SECURITY_GROUP_ID}" \
+              "TokenActiveListTableName=${TOKEN_ACTIVELIST_TABLE_NAME}" \
+              "PatientTopicArn=${PATIENT_TOPIC_ARN}" \
+              "RefreshTokenTableName=${REFRESH_TOKEN_TABLE_NAME}" \
+              "DatabaseHost=${DB_HOST}" \
+              "DatabaseName=${DB_NAME}" \
+              "DatabaseSecretArn=${DB_SECRET_ARN}" \
+              "JwtSecretParameterName=/${PROJECT_NAME}/${ENVIRONMENT_NAME}/auth/jwt-secret" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+
+          echo "API Stack deployed successfully."
+
+          # REST API stages only serve a deployment: publish a fresh one on every release.
+          API_ID="$(aws cloudformation describe-stacks --stack-name "${STACK_NAME}" \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiId'].OutputValue | [0]" --output text --region "${AWS_REGION}")"
+          aws apigateway create-deployment --rest-api-id "${API_ID}" --stage-name "${ENVIRONMENT_NAME}" \
+            --description "Release ${GITHUB_SHA}" --region "${AWS_REGION}" >/dev/null
+          echo "API deployment created for stage ${ENVIRONMENT_NAME}."
+
+      # ==========================================
+      # Deploy Authentication Stack AFTER the API Stack
+      # This releases the legacy Materialiser role export dependency first.
+      # ==========================================
+      - name: Deploy Authentication Stack
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          STACK_NAME="${PROJECT_NAME}-${ENVIRONMENT_NAME}-auth"
+
+          echo "Deploying Authentication Stack: ${STACK_NAME}"
+
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/auth.yaml \
+            --stack-name "${STACK_NAME}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --parameter-overrides \
+              "ProjectName=${PROJECT_NAME}" \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "RefreshTokenTableName=${REFRESH_TOKEN_TABLE_NAME}" \
+              "TokenActiveListTableName=${TOKEN_ACTIVELIST_TABLE_NAME}" \
+              "PatientTopicArn=${PATIENT_TOPIC_ARN}" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+
+      # ==========================================
+      # STEP 13B: Initialize the RDS MySQL schema through a temporary VPC Lambda
+      # The GitHub-hosted runner cannot directly connect to private RDS.
+      # This function reuses the VPC settings and execution role of the auth Lambda.
+      # ==========================================
+      - name: Initialize RDS MySQL schema
+        shell: bash
+        env:
+          ALLOW_SCHEMA_REBUILD_VAR: ${{ vars.MEDISLOT_ALLOW_SCHEMA_REBUILD }}
+        run: |
+          set -euo pipefail
+
+          AUTH_FUNCTION="${PROJECT_NAME}-${ENVIRONMENT_NAME}-auth"
+          # Never drop tables automatically: a rebuild deletes every registered account.
+          # Set the GitHub variable MEDISLOT_ALLOW_SCHEMA_REBUILD=true for ONE deploy only if you
+          # really want a dev reset, then remove it again.
+          if [[ "${ENVIRONMENT_NAME}" == "dev" && "${ALLOW_SCHEMA_REBUILD_VAR:-}" == "true" ]]; then ALLOW_REBUILD=true; else ALLOW_REBUILD=false; fi
+          BOOTSTRAP_FUNCTION="${PROJECT_NAME}-${ENVIRONMENT_NAME}-schema-bootstrap-${GITHUB_RUN_ID}"
+          PACKAGE_DIR="${RUNNER_TEMP}/schema-bootstrap-package"
+          ZIP_FILE="${RUNNER_TEMP}/schema-bootstrap.zip"
+          PAYLOAD_FILE="${RUNNER_TEMP}/schema-bootstrap-payload.json"
+          RESPONSE_FILE="${RUNNER_TEMP}/schema-bootstrap-response.json"
+
+          cleanup() {
+            aws lambda delete-function --function-name "${BOOTSTRAP_FUNCTION}" --region "${AWS_REGION}" >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT
+
+          if [[ ! -f application/database/schema.sql ]]; then
+            echo "::error::application/database/schema.sql was not found."
+            exit 1
+          fi
+
+          # Reuse the existing auth Lambda's role and VPC configuration so the
+          # bootstrap function can read the DB secret and reach private RDS.
+          AUTH_CONFIG="$(aws lambda get-function-configuration --function-name "${AUTH_FUNCTION}" --region "${AWS_REGION}")"
+          ROLE_ARN="$(python -c 'import json,sys; print(json.load(sys.stdin).get("Role", ""))' <<< "${AUTH_CONFIG}")"
+          SUBNET_IDS="$(python -c 'import json,sys; d=json.load(sys.stdin); print(",".join(d.get("VpcConfig",{}).get("SubnetIds",[])))' <<< "${AUTH_CONFIG}")"
+          SECURITY_GROUP_IDS="$(python -c 'import json,sys; d=json.load(sys.stdin); print(",".join(d.get("VpcConfig",{}).get("SecurityGroupIds",[])))' <<< "${AUTH_CONFIG}")"
+
+          if [[ -z "${ROLE_ARN}" || -z "${SUBNET_IDS}" || -z "${SECURITY_GROUP_IDS}" ]]; then
+            echo "::error::Auth Lambda must have an execution role, VPC subnets, and security groups to initialize private RDS."
+            exit 1
+          fi
+
+          rm -rf "${PACKAGE_DIR}"
+          mkdir -p "${PACKAGE_DIR}/application/database"
+          python -m pip install --requirement requirements-auth.txt --target "${PACKAGE_DIR}"
+          cp application/__init__.py "${PACKAGE_DIR}/application/__init__.py"
+          cp application/database/__init__.py application/database/connection.py "${PACKAGE_DIR}/application/database/"
+          cp application/database/schema.sql "${PACKAGE_DIR}/application/database/schema.sql"
+          cp application/database/init_schema.py "${PACKAGE_DIR}/application/database/init_schema.py"
+          ( cd "${PACKAGE_DIR}" && zip -qr "${ZIP_FILE}" . )
+
+          aws lambda create-function \
+            --function-name "${BOOTSTRAP_FUNCTION}" \
+            --runtime python3.12 \
+            --handler application.database.init_schema.lambda_handler \
+            --role "${ROLE_ARN}" \
+            --timeout 300 \
+            --memory-size 256 \
+            --zip-file "fileb://${ZIP_FILE}" \
+            --vpc-config "SubnetIds=${SUBNET_IDS},SecurityGroupIds=${SECURITY_GROUP_IDS}" \
+            --environment "Variables={DB_HOST=${DB_HOST},DB_NAME=${DB_NAME},DATABASE_SECRET_ARN=${DB_SECRET_ARN},DB_PORT=3306,ALLOW_SCHEMA_REBUILD=${ALLOW_REBUILD}}" \
+            --region "${AWS_REGION}" >/dev/null
+
+          aws lambda wait function-active-v2 \
+            --function-name "${BOOTSTRAP_FUNCTION}" \
+            --region "${AWS_REGION}"
+
+          printf '{}' > "${PAYLOAD_FILE}"
+          # AWS CLI read timeout must exceed the Lambda's 300-second timeout.
+          aws lambda invoke \
+            --function-name "${BOOTSTRAP_FUNCTION}" \
+            --invocation-type RequestResponse \
+            --payload "fileb://${PAYLOAD_FILE}" \
+            --cli-binary-format raw-in-base64-out \
+            --cli-connect-timeout 30 \
+            --cli-read-timeout 330 \
+            "${RESPONSE_FILE}" \
+            --region "${AWS_REGION}" > "${RUNNER_TEMP}/schema-bootstrap-invoke-metadata.json"
+
+          echo "Schema bootstrap Lambda response:"
+          cat "${RESPONSE_FILE}"
+          if grep -q '\"FunctionError\"' "${RUNNER_TEMP}/schema-bootstrap-invoke-metadata.json"; then
+            echo "::error::Schema initialization Lambda returned a function error. Recent CloudWatch logs follow."
+            aws logs tail "/aws/lambda/${BOOTSTRAP_FUNCTION}" \
+              --since 15m \
+              --format short \
+              --region "${AWS_REGION}" || true
+            exit 1
+          fi
+          echo "RDS schema initialization completed successfully."
+
+      # ==========================================
+      # STEP 13C: Verify that the slot materialiser is idempotent
+      # ==========================================
+      - name: Verify slot materialiser idempotency
+        shell: bash
+        run: |
+          set -euo pipefail
+          FN="$(aws cloudformation describe-stacks --stack-name "${PROJECT_NAME}-${ENVIRONMENT_NAME}-doctor" \
+            --query "Stacks[0].Outputs[?OutputKey=='SlotMaterialiserFunctionName'].OutputValue | [0]" \
+            --output text --region "${AWS_REGION}")"
+          for run in 1 2; do
+            aws lambda invoke --function-name "${FN}" --payload '{}' --cli-binary-format raw-in-base64-out \
+              --cli-read-timeout 330 "${RUNNER_TEMP}/mat-${run}.json" --region "${AWS_REGION}" > "${RUNNER_TEMP}/mat-meta-${run}.json"
+            if grep -q FunctionError "${RUNNER_TEMP}/mat-meta-${run}.json"; then
+              echo "::error::Materialiser run ${run} failed"; cat "${RUNNER_TEMP}/mat-${run}.json"; exit 1
+            fi
+            echo "Run ${run}: $(cat "${RUNNER_TEMP}/mat-${run}.json")"
+          done
+          python - <<'PY'
+          import json, os
+          second = json.load(open(os.environ["RUNNER_TEMP"] + "/mat-2.json"))
+          assert second["errors"] == 0 and second["inserted"] == 0, f"second run created slots: {second}"
+          print("Materialiser is idempotent: the second run inserted 0 slots.")
+          PY
+
+      # ==========================================
+      # STEP 14A: Observability (Milestone 7): dashboard, alarms, budget
+      # ==========================================
+      - name: Deploy Observability Stack
+        shell: bash
+        env:
+          ALARM_EMAIL_INPUT: ${{ vars.MEDISLOT_ALARM_EMAIL }}
+          MONTHLY_BUDGET_INPUT: ${{ vars.MEDISLOT_MONTHLY_BUDGET_USD }}
+        run: |
+          set -euo pipefail
+          out() {
+            aws cloudformation describe-stacks --stack-name "${PROJECT_NAME}-${ENVIRONMENT_NAME}-$1" \
+              --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue | [0]" --output text --region "${AWS_REGION}"
+          }
+          DB_INSTANCE_ID="$(out data DBInstanceIdentifier)"
+          NOTIF_Q="$(out notifications NotificationQueueName)"
+          NOTIF_DLQ="$(out notifications NotificationDeadLetterQueueName)"
+          WL_Q="$(out notifications WaitlistQueueName)"
+          WL_DLQ="$(out notifications WaitlistDeadLetterQueueName)"
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/observability.yaml \
+            --stack-name "${PROJECT_NAME}-${ENVIRONMENT_NAME}-observability" \
+            --parameter-overrides \
+              "ProjectName=${PROJECT_NAME}" \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "DBInstanceIdentifier=${DB_INSTANCE_ID}" \
+              "SlotCapacityTableName=${SLOT_CAPACITY_TABLE_NAME}" \
+              "WaitlistTableName=${WAITLIST_TABLE_NAME}" \
+              "HoldOffersTableName=${HOLD_OFFERS_TABLE_NAME}" \
+              "NotificationQueueName=${NOTIF_Q}" \
+              "NotificationDlqName=${NOTIF_DLQ}" \
+              "WaitlistQueueName=${WL_Q}" \
+              "WaitlistDlqName=${WL_DLQ}" \
+              "StateMachineArn=${RESCHEDULE_STATE_MACHINE_ARN}" \
+              "AlarmEmail=${ALARM_EMAIL_INPUT:-}" \
+              "MonthlyBudgetUsd=${MONTHLY_BUDGET_INPUT:-50}" \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+
+      # Activate the Project cost allocation tag so the AWS Budget can filter by it (needs ce:UpdateCostAllocationTagsStatus;
+      # a tag can only be activated after the first tagged resource exists, so a failure here is reported, not fatal).
+      - name: Activate cost allocation tag
+        shell: bash
+        run: |
+          aws ce update-cost-allocation-tags-status --region us-east-1 \
+            --cost-allocation-tags-status TagKey=Project,Status=Active TagKey=Environment,Status=Active \
+            || echo "::warning::Could not activate the cost allocation tags automatically; activate Project in Billing -> Cost allocation tags."
+
+      # ==========================================
+      # STEP 13D: Verify the booking tables really exist and the Lambdas point at them
+      # (the end-to-end smoke test now runs as the LAST job, after the web stack)
+      # ==========================================
+      - name: Verify booking tables and Lambda wiring
+        shell: bash
+        run: |
+          set -euo pipefail
+          for table in "${IDEMPOTENCY_TABLE_NAME}" "${SLOT_CAPACITY_TABLE_NAME}"; do
+            aws dynamodb describe-table --table-name "${table}" --region "${AWS_REGION}" \
+              --query 'Table.TableStatus' --output text >/dev/null \
+              || { echo "::error::DynamoDB table '${table}' does not exist in ${AWS_REGION}. Fix the Data stack output or recreate the table."; exit 1; }
+            echo "table ${table} exists"
+          done
+          for fn in "${PROJECT_NAME}-${ENVIRONMENT_NAME}-patient-api" "${PROJECT_NAME}-${ENVIRONMENT_NAME}-doctor-api"; do
+            got_idem="$(aws lambda get-function-configuration --function-name "${fn}" --region "${AWS_REGION}" \
+              --query 'Environment.Variables.IDEMPOTENCY_TABLE_NAME' --output text)"
+            got_slot="$(aws lambda get-function-configuration --function-name "${fn}" --region "${AWS_REGION}" \
+              --query 'Environment.Variables.SLOT_CAPACITY_TABLE_NAME' --output text)"
+            echo "${fn}: idempotency=${got_idem} slot-capacity=${got_slot}"
+            if [[ "${got_idem}" != "${IDEMPOTENCY_TABLE_NAME}" || "${got_slot}" != "${SLOT_CAPACITY_TABLE_NAME}" ]]; then
+              echo "::error::${fn} points at the wrong DynamoDB table (expected ${IDEMPOTENCY_TABLE_NAME} / ${SLOT_CAPACITY_TABLE_NAME})."
+              exit 1
+            fi
+          done
+
+  deploy-web:
+    name: Package and Deploy MediSlot Web
+    runs-on: ubuntu-latest
+    needs: deploy-infrastructure
+    environment:
+      name: ${{ github.event.inputs.environment || 'dev' }}
+    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/milestone-')
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      PROJECT_NAME: medislot
+      ENVIRONMENT_NAME: ${{ github.event.inputs.environment || 'dev' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # Build dependencies in a Python 3.9 container to match Amazon Linux 2023.
+      # This avoids actions/setup-python trying to install an unavailable 3.9 runtime
+      # on newer GitHub-hosted Ubuntu runners.
+      - name: Configure AWS credentials with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: MediSlotWebDeployment
+
+      - name: Read required stack outputs
+        shell: bash
+        run: |
+          set -euo pipefail
+          output() {
+            aws cloudformation describe-stacks \
+              --stack-name "${PROJECT_NAME}-${ENVIRONMENT_NAME}-$1" \
+              --query "Stacks[0].Outputs[?OutputKey=='$2'].OutputValue | [0]" \
+              --output text --region "${AWS_REGION}"
+          }
+
+          LAMBDA_ARTIFACTS_BUCKET="$(output data ArtifactsBucketName)"
+          VPC_ID="$(output network VpcId)"
+          PUBLIC_SUBNET_ID="$(output network PublicSubnet1Id)"
+          API_ENDPOINT="$(output api ApiEndpoint)"
+          SSM_ENDPOINT_SG_ID="$(output network AwsServiceEndpointSecurityGroupId)"
+
+          for name in LAMBDA_ARTIFACTS_BUCKET VPC_ID PUBLIC_SUBNET_ID API_ENDPOINT SSM_ENDPOINT_SG_ID; do
+            value="${!name}"
+            if [[ -z "${value}" || "${value}" == "None" ]]; then
+              echo "::error::Missing required CloudFormation output: ${name}"
+              exit 1
+            fi
+            echo "${name}=${value}" >> "${GITHUB_ENV}"
+          done
+
+      - name: Build self-contained web application package
+        shell: bash
+        run: |
+          set -euo pipefail
+          WEB_DIR="${RUNNER_TEMP}/web-package"
+          ZIP_FILE="${RUNNER_TEMP}/medislot-web.zip"
+          rm -rf "${WEB_DIR}" "${ZIP_FILE}"
+          mkdir -p "${WEB_DIR}/web" "${WEB_DIR}/vendor"
+
+          cp -R web/. "${WEB_DIR}/web/"
+          printf 'from web.app import create_app\napp = create_app()\n' > "${WEB_DIR}/app.py"
+
+          # Build dependencies using the same Python minor version as EC2.
+          docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -e HOME=/tmp \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            -v "${WEB_DIR}:/out" \
+            python:3.9-slim \
+            python -m pip install --disable-pip-version-check --no-cache-dir \
+              --no-compile --target /out/vendor -r /src/web/requirements.txt
+
+          find "${WEB_DIR}" -name '__pycache__' -type d -prune -exec rm -rf {} +
+          find "${WEB_DIR}" -name '*.pyc' -delete
+          (cd "${WEB_DIR}" && zip -qr "${ZIP_FILE}" .)
+          test -s "${ZIP_FILE}"
+          echo "Prepared web package size: $(du -h "${ZIP_FILE}" | cut -f1)"
+
+          WEB_KEY="web/${ENVIRONMENT_NAME}/${GITHUB_SHA}/medislot-web.zip"
+          aws s3 cp "${ZIP_FILE}" "s3://${LAMBDA_ARTIFACTS_BUCKET}/${WEB_KEY}" \
+            --region "${AWS_REGION}"
+          echo "WEB_PACKAGE_KEY=${WEB_KEY}" >> "${GITHUB_ENV}"
+
+      # A stack whose first creation failed sits in ROLLBACK_COMPLETE and cannot be updated.
+      # It holds no live resources, so print why it failed, delete it and let the deploy recreate it.
+      - name: Clear a failed web stack (ROLLBACK_COMPLETE only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          STACK_NAME="${PROJECT_NAME}-${ENVIRONMENT_NAME}-web"
+
+          STATUS="$(aws cloudformation describe-stacks --stack-name "${STACK_NAME}" \
+            --query 'Stacks[0].StackStatus' --output text --region "${AWS_REGION}" 2>/dev/null || echo NOT_FOUND)"
+          echo "Web stack status: ${STATUS}"
+
+          if [[ "${STATUS}" == "ROLLBACK_COMPLETE" ]]; then
+            echo "Why the earlier creation failed:"
+            aws cloudformation describe-stack-events --stack-name "${STACK_NAME}" \
+              --query "StackEvents[?contains(ResourceStatus,'FAILED')].[LogicalResourceId,ResourceStatusReason]" \
+              --output text --region "${AWS_REGION}" || true
+            aws cloudformation delete-stack --stack-name "${STACK_NAME}" --region "${AWS_REGION}"
+            aws cloudformation wait stack-delete-complete --stack-name "${STACK_NAME}" --region "${AWS_REGION}"
+            echo "Deleted ${STACK_NAME}; it will be created fresh."
+          fi
+
+      - name: Deploy Web CloudFormation Stack
+        shell: bash
+        run: |
+          set -euo pipefail
+          STACK_NAME="${PROJECT_NAME}-${ENVIRONMENT_NAME}-web"
+          aws cloudformation deploy \
+            --tags "Project=${PROJECT_NAME}" "Environment=${ENVIRONMENT_NAME}" "ManagedBy=github-actions" \
+            --template-file infrastructure/cloudformation/web.yaml \
+            --stack-name "${STACK_NAME}" \
+            --parameter-overrides \
+              "ProjectName=${PROJECT_NAME}" \
+              "EnvironmentName=${ENVIRONMENT_NAME}" \
+              "VpcId=${VPC_ID}" \
+              "PublicSubnetId=${PUBLIC_SUBNET_ID}" \
+              "ArtifactsBucketName=${LAMBDA_ARTIFACTS_BUCKET}" \
+              "WebPackageKey=${WEB_PACKAGE_KEY}" \
+              "ApiBaseUrl=${API_ENDPOINT}" \
+              "SsmEndpointSecurityGroupId=${SSM_ENDPOINT_SG_ID}" \
+            --capabilities CAPABILITY_NAMED_IAM \
+            --no-fail-on-empty-changeset \
+            --region "${AWS_REGION}"
+
+          WEB_URL="$(aws cloudformation describe-stacks --stack-name "${STACK_NAME}" \
+            --query "Stacks[0].Outputs[?OutputKey=='WebUrl'].OutputValue | [0]" \
+            --output text --region "${AWS_REGION}")"
+          echo "WEB_URL=${WEB_URL}" >> "${GITHUB_ENV}"
+          echo "Web application URL: ${WEB_URL}"
+          echo "Deployed web package: ${WEB_PACKAGE_KEY}"
+
+      - name: Verify web health and login pages
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          code=""
+          for attempt in $(seq 1 60); do
+            code="$(curl -sS -o /dev/null -w '%{http_code}' --connect-timeout 5 --max-time 10 \
+              "${WEB_URL}/healthz" || true)"
+            if [[ "${code}" == "200" ]]; then
+              break
+            fi
+            echo "Health check attempt ${attempt}/60 returned HTTP ${code:-no response}"
+            sleep 5
+          done
+
+          if [[ "${code}" != "200" ]]; then
+            STACK="${PROJECT_NAME}-${ENVIRONMENT_NAME}-web"
+            INSTANCE_ID="$(aws cloudformation describe-stacks --stack-name "${STACK}" \
+              --query "Stacks[0].Outputs[?OutputKey=='WebInstanceId'].OutputValue | [0]" \
+              --output text --region "${AWS_REGION}" || true)"
+            echo "::error::Web health check failed. Instance: ${INSTANCE_ID}"
+            if [[ -n "${INSTANCE_ID}" && "${INSTANCE_ID}" != "None" ]]; then
+              aws ec2 get-console-output --instance-id "${INSTANCE_ID}" --latest \
+                --output text --region "${AWS_REGION}" | tail -n 100 || true
+            fi
+            exit 1
+          fi
+
+          # Keep cookies: Flask creates the CSRF token in its signed session cookie.
+          for portal in doctor patient; do
+            page_file="${RUNNER_TEMP}/${portal}-login.html"
+            cookie_file="${RUNNER_TEMP}/${portal}-cookies.txt"
+            headers_file="${RUNNER_TEMP}/${portal}-headers.txt"
+
+            status="$(curl -sS --max-time 20 \
+              -c "${cookie_file}" -b "${cookie_file}" \
+              -D "${headers_file}" -o "${page_file}" \
+              -w '%{http_code}' "${WEB_URL}/${portal}/login")"
+
+            if [[ "${status}" != "200" ]]; then
+              echo "::error::${portal} login page returned HTTP ${status}"
+              cat "${headers_file}" || true
+              head -c 1500 "${page_file}" || true
+              exit 1
+            fi
+
+            # Parse HTML attributes rather than relying on exact quote/attribute formatting.
+            python - "${page_file}" "${portal}" <<'PY'
+          import sys
+          from html.parser import HTMLParser
+
+          class LoginFormParser(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.has_login_form = False
+                  self.has_csrf = False
+                  self.in_form = False
+
+              def handle_starttag(self, tag, attrs):
+                attrs = dict(attrs)
+
+                if tag == "form":
+                    self.in_form = True
+
+                    if attrs.get("method", "").lower() == "post":
+                        self.has_login_form = True
+
+                elif tag == "input" and self.in_form:
+                    if (
+                        attrs.get("name") == "csrf_token"
+                        and attrs.get("type", "").lower() == "hidden"
+                        and attrs.get("value", "").strip()
+                    ):
+                        self.has_csrf = True
+
+              def handle_endtag(self, tag):
+                  if tag == "form":
+                      self.in_form = False
+
+          path, portal = sys.argv[1], sys.argv[2]
+          with open(path, encoding="utf-8") as stream:
+              html = stream.read()
+
+          parser = LoginFormParser()
+          parser.feed(html)
+          if not parser.has_login_form:
+              print(f"::error::{portal} login page did not render a POST login form")
+              print(html[:1500])
+              raise SystemExit(1)
+          if not parser.has_csrf:
+              print(f"::error::{portal} login form is missing its hidden CSRF input")
+              print(html[:1500])
+              raise SystemExit(1)
+          print(f"{portal.capitalize()} login form and CSRF field verified.")
+          PY
+          done
+
+          echo "Web health and doctor/patient login page checks passed."
+
+      - name: Deployment summary
+        if: always()
+        shell: bash
+        run: |
+          echo "MediSlot deployment summary"
+          for stack in network data dynamodb booking storage auth doctor api web; do
+            name="${PROJECT_NAME}-${ENVIRONMENT_NAME}-${stack}"
+            status="$(aws cloudformation describe-stacks --stack-name "${name}" \
+              --query 'Stacks[0].StackStatus' --output text --region "${AWS_REGION}" 2>/dev/null || true)"
+            echo "${name}: ${status:-NOT_FOUND}"
+          done
+
+  # ==========================================
+  # LAST JOB: end-to-end smoke test, only after BOTH the API and the web stack are deployed
+  # ==========================================
+  smoke-test:
+    name: Smoke test the deployed API
+    runs-on: ubuntu-latest
+    needs: [deploy-infrastructure, deploy-web]
+    environment:
+      name: ${{ github.event.inputs.environment || 'dev' }}
+    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/milestone-')
+    env:
+      AWS_REGION: ${{ vars.AWS_REGION }}
+      PROJECT_NAME: medislot
+      ENVIRONMENT_NAME: ${{ github.event.inputs.environment || 'dev' }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials with OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_ARN }}
+          aws-region: ${{ vars.AWS_REGION }}
+          role-session-name: MediSlotSmokeTest
+
+      - name: Smoke test the deployed API (booking, idempotency, cancellation, refunds)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export API_BASE_URL="$(aws cloudformation describe-stacks \
+            --stack-name "${PROJECT_NAME}-${ENVIRONMENT_NAME}-api" \
+            --query "Stacks[0].Outputs[?OutputKey=='ApiEndpoint'].OutputValue | [0]" --output text --region "${AWS_REGION}")"
+          # If the optional doctor registration code exists, the test needs it too.
+          export DOCTOR_REGISTRATION_CODE="$(aws ssm get-parameter --with-decryption \
+            --name "/${PROJECT_NAME}/${ENVIRONMENT_NAME}/auth/doctor-registration-code" \
+            --query Parameter.Value --output text --region "${AWS_REGION}" 2>/dev/null || true)"
+          python3 scripts/smoke_test.py

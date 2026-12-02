@@ -1,0 +1,225 @@
+{% extends "base.html" %}
+{% from "_slot_card.html" import slot_card %}
+
+{% block title %}
+Schedule - MediSlot
+{% endblock %}
+
+{% block content %}
+
+<h1>Doctor schedule</h1>
+
+<div class="card schedule-toolbar">
+
+  <div class="actions">
+
+    <a class="btn secondary"
+       href="{{ url_for('doctor.schedule', view='week', date=prev_date) }}">
+      &larr; Previous week
+    </a>
+
+    <strong>
+      {{ data.from }}
+      {% if data.to != data.from %}
+        to {{ data.to }}
+      {% endif %}
+    </strong>
+
+    <a class="btn secondary"
+       href="{{ url_for('doctor.schedule', view='week', date=next_date) }}">
+      Next week &rarr;
+    </a>
+
+  </div>
+
+  <form class="actions" method="get">
+
+    <input type="hidden"
+           name="view"
+           value="week">
+
+    <input type="date"
+           name="date"
+           value="{{ anchor }}"
+           style="width:auto">
+
+    <button class="secondary"
+            type="submit">
+      Go to date
+    </button>
+
+  </form>
+
+</div>
+
+<p class="muted small">
+  Times shown in {{ data.timezone }}.
+  Select a date to see that day's slots and appointments below.
+</p>
+
+
+<!-- CALENDAR -->
+
+<div class="card calendar-card">
+
+  <div class="calendar-header">
+
+    <h2>Weekly calendar</h2>
+
+    <a class="btn secondary"
+       href="{{ url_for('doctor.schedule', view='day', date=anchor) }}">
+      Day view
+    </a>
+
+  </div>
+
+  <div class="calendar-grid">
+
+    {% for day in calendar_data.days %}
+
+    <a class="calendar-day
+       {{ 'selected' if day.date == anchor else '' }}
+       {{ 'blackout-day' if day.blackout else '' }}"
+       href="{{ url_for('doctor.schedule', view='day', date=day.date) }}">
+
+      <span class="calendar-weekday">
+        {{ day.weekday[:3] }}
+      </span>
+
+      <span class="calendar-date">
+        {{ day.date[8:10] }}
+      </span>
+
+      {% if day.blackout %}
+
+        <span class="calendar-badge blocked">
+          Blackout
+        </span>
+
+      {% elif day.slots %}
+
+        <span class="calendar-badge">
+          {{ day.slots|length }}
+          slot{{ '' if day.slots|length == 1 else 's' }}
+        </span>
+
+      {% else %}
+
+        <span class="calendar-badge muted-badge">
+          No slots
+        </span>
+
+      {% endif %}
+
+    </a>
+
+    {% endfor %}
+
+  </div>
+
+</div>
+
+
+<!-- SCHEDULE -->
+
+{% for day in data.days %}
+
+<div class="card schedule-day
+     {{ 'selected-day' if day.date == anchor else '' }}">
+
+  <div class="schedule-day-header">
+
+    <div>
+
+      <h2>
+        {{ day.weekday }},
+        {{ day.date }}
+      </h2>
+
+      {% if day.blackout %}
+
+        <span class="tag blocked">
+
+          Blackout
+
+          {% if day.blackout_reason %}
+            : {{ day.blackout_reason }}
+          {% endif %}
+
+        </span>
+
+      {% endif %}
+
+    </div>
+
+    <span class="muted small">
+      {% if day.blackout and not day.slots %}Unavailable{% else %}{{ day.slots|length }} slot{{ '' if day.slots|length == 1 else 's' }}{% endif %}
+    </span>
+
+  </div>
+
+
+  {% if day.slots %}
+
+  <div class="slot-grid">
+    {% for s in day.slots %}
+    {% call slot_card(s, show_booked=True) %}
+      {% if s.appointments %}
+      <div class="slot-patients">
+        <strong class="small">Appointments</strong>
+        {% for a in s.appointments %}
+        <div class="patient-row">
+          <span>{{ a.patient_name }}</span>
+          {% if a.patient_phone %}<span class="muted small">{{ a.patient_phone }}</span>{% endif %}
+          <span class="tag">{{ a.status }}</span>
+          {% if a.can_mark_attendance %}
+          <form class="attendance" method="post" action="{{ url_for('doctor.attendance', appointment_id=a.appointment_id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <input type="hidden" name="date" value="{{ day.date }}">
+            <span class="tip" data-tip="Patient came. This is also the default: if you choose nothing before this slot ends, the patient is marked as attended."><button name="outcome" value="complete" class="secondary" type="submit">Attended</button></span>
+            <span class="tip" data-tip="Patient did not come. The fee is kept and the slot is closed."><button name="outcome" value="no-show" class="danger" type="submit" onclick="return confirm('Mark this patient as a no-show? The fee is kept and the slot is closed.');">No-show &ndash; close slot</button></span>
+          </form>
+          {% elif a.status == 'CONFIRMED' %}
+          <span class="attendance"><span class="tip" data-tip="Available only while this slot is running."><button class="secondary" type="button" disabled>Attended</button></span> <span class="tip" data-tip="Available only while this slot is running."><button class="danger" type="button" disabled>No-show &ndash; close slot</button></span></span>
+          {% endif %}
+        </div>
+        {% endfor %}
+      </div>
+      {% else %}
+      <span class="muted small">No booked patients</span>
+      {% endif %}
+
+      {% if s.status in ('OPEN', 'FULL', 'BLOCKED') and s.slot_id and not s.started %}
+      <form class="cancel-slot" method="post" action="{{ url_for('doctor.cancel_slot') }}"
+            onsubmit="return confirm('Cancel this slot? Every booked patient is refunded in full.');">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="slot_id" value="{{ s.slot_id }}">
+        <input type="hidden" name="date" value="{{ day.date }}">
+        <input name="reason" maxlength="255" placeholder="Reason (shown to patients)">
+        <button class="danger" type="submit">Cancel slot{% if s.appointments %} &amp; refund {{ s.appointments|length }}{% endif %}</button>
+      </form>
+      {% elif s.status == 'CLOSED' %}
+      <span class="tag blocked">Cancelled</span>
+      {% endif %}
+    {% endcall %}
+    {% endfor %}
+  </div>
+
+  {% elif day.blackout %}
+
+    <p class="muted">
+      Blackout day{% if day.blackout_reason %} ({{ day.blackout_reason }}){% endif %}.
+      No appointments are offered, even if weekly availability is set for {{ day.weekday }}.
+    </p>
+
+  {% else %}
+
+    <p class="muted">No appointment slots for this day.</p>
+
+  {% endif %}
+
+</div>
+
+{% endfor %}
+
+{% endblock %}

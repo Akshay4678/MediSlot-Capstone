@@ -2,9 +2,9 @@ name: MediSlot CI
 
 on:
   push:
-    branches: [master, milestone-2-branch, milestone-3-branch]
+    branches: [master, milestone-2-branch, milestone-3-branch,tempoprbranch]
   pull_request:
-    branches: [master, milestone-2-branch, milestone-3-branch]
+    branches: [master, milestone-2-branch, milestone-3-branch,tempoprbranch]
   workflow_dispatch:
 
 permissions:

@@ -1,0 +1,81 @@
+{% extends "base.html" %}
+{% from "_slot_card.html" import slot_card %}
+{% block title %}Available slots - MediSlot{% endblock %}
+{% block content %}
+<section class="page-head">
+  <h1>Available slots</h1>
+  <p class="muted">Times are shown in the doctor's timezone: <strong>{{ data.timezone }}</strong></p>
+</section>
+
+<div class="card">
+  <form method="get" class="form-grid">
+    <label>From
+      <input type="date" name="date" value="{{ date }}">
+    </label>
+    <label>To (any date within the next 30 day)
+      <input type="date" name="to" value="{{ until }}">
+    </label>
+    <label>Consultation type
+      <select name="consultation_type">
+        <option value="">Any type</option>
+        {% for t in type_options %}
+        <option value="{{ t }}" {{ 'selected' if kind == t else '' }}>{{ t }}</option>
+        {% endfor %}
+      </select>
+    </label>
+    <div class="actions"><button type="submit">Show slots</button></div>
+  </form>
+</div>
+
+{% set full_by_day = {} %}
+{% for fd in data.full_days if fd.slots %}{% set _ = full_by_day.update({fd.date: fd.slots}) %}{% endfor %}
+{% if data.slots or data.full_slots %}
+  {% for day in data.days if day.slots or full_by_day.get(day.date) %}
+  <div class="card">
+    <h2>{{ day.date }}</h2>
+    <div class="slot-grid">
+    {% for s in day.slots %}
+      {% call slot_card(s) %}
+      {% if s.booked_by_me %}
+        <span class="tag">You have booked this slot</span>
+      {% else %}
+      <form method="post" action="{{ url_for('patient.book') }}" class="slot-book">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="slot_id" value="{{ s.slot_id }}">
+        <input type="hidden" name="doctor_id" value="{{ doctor_id }}">
+        <input type="hidden" name="date" value="{{ date }}">
+        <input type="hidden" name="to" value="{{ until }}">
+        <input type="hidden" name="idempotency_key" value="{{ booking_key }}-{{ loop.index }}-{{ day.date }}">
+        <input type="hidden" name="consultation_type" value="{{ kind }}">
+        <button type="submit">Book</button>
+      </form>
+      {% endif %}
+      {% endcall %}
+    {% endfor %}
+    {% for s in full_by_day.get(day.date, []) %}
+      {% call slot_card(s) %}
+      {% if s.booked_by_me %}
+        <span class="tag">You have booked this slot</span>
+      {% elif waiting.get(s.slot_id) %}
+        <span class="tag">On the waitlist{% if waiting[s.slot_id].position %} &middot; position {{ waiting[s.slot_id].position }}{% endif %}</span>
+        {% if waiting[s.slot_id].offer %}<a class="btn" href="{{ url_for('patient.waitlist') }}">A seat is held for you</a>{% endif %}
+      {% else %}
+      <form method="post" action="{{ url_for('patient.waitlist_join') }}" class="slot-book">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="slot_id" value="{{ s.slot_id }}">
+        <input type="hidden" name="doctor_id" value="{{ doctor_id }}">
+        <input type="hidden" name="date" value="{{ date }}">
+        <input type="hidden" name="to" value="{{ until }}">
+        <input type="hidden" name="consultation_type" value="{{ kind }}">
+        <button class="secondary" type="submit">Full &ndash; join waitlist</button>
+      </form>
+      {% endif %}
+      {% endcall %}
+    {% endfor %}
+    </div>
+  </div>
+  {% endfor %}
+{% else %}
+  <div class="card empty"><p class="muted">No open slots for this date range.</p></div>
+{% endif %}
+{% endblock %}

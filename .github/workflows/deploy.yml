@@ -6,6 +6,7 @@ on:
       - master
       - milestone-2-branch
       - milestone-3-branch
+      - tempoprbranch
 
   workflow_dispatch:
     inputs:

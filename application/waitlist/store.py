@@ -14,31 +14,28 @@ WaitlistTable   one item per waiting patient per slot
     GSI order-index    slot_id + joined_at   -> the queue, ordered by join time (first in, first offered)
     GSI patient-index  patient_id + slot_id  -> "my waitlists" and the at-most-5 rule
 
-HoldOffersTable one item per hold offer
+HoldOffersTable one item per LIVE hold offer
     partition key  offer_id
     slot_id, patient_id, created_at, expires_at (epoch seconds), expires_at_utc (ISO text)
-    status         LIVE | ACCEPTED | EXPIRED | CANCELLED
-    purge_at       DynamoDB TTL attribute: the item is deleted about a day after it ended (TTL only cleans up;
-                   the LIVE -> EXPIRED transition is done by the sweeper, because TTL cannot drive state)
+    status         LIVE only
     GSI slot-index     slot_id + created_at
     GSI patient-index  patient_id + created_at
     GSI status-index   status + expires_at  -> "LIVE offers that are due", for the expiry sweeper
 
-Every state change is a CONDITIONAL write (status must still be what the caller saw), so two workers can
-never both win the same transition: that is what makes exclusivity checkable.
+Terminal outcomes are not retained in DynamoDB. An accepted offer is represented by the
+confirmed appointment in RDS; expired/cancelled offers are deleted when their seat is
+handed on. Conditional deletes plus the RDS slot lock prevent accept and expiry from
+winning the same held seat.
 """
 
 import calendar
 
 from application.booking.errors import is_conditional_failure
 
-# An offer row is only needed while it is LIVE and, for a short time after, so that (a) a retried accept of an ACCEPTED
-# offer still finds its appointment and (b) a late accept gets the clear OFFER_EXPIRED answer. The margin also covers a
-# sweeper outage: a LIVE offer must never be deleted before the sweeper has handed its seat on. One day is plenty.
-PURGE_AFTER_SECONDS = 24 * 3600
-
 WAITING, OFFERED = "WAITING", "OFFERED"
-LIVE, ACCEPTED, EXPIRED, CANCELLED = "LIVE", "ACCEPTED", "EXPIRED", "CANCELLED"
+# HoldOffersTable stores only live offers. Terminal outcomes are removed after the
+# appointment/seat hand-off is complete; appointments are the durable record for accepts.
+LIVE = "LIVE"
 
 
 def epoch(naive_utc):
@@ -148,8 +145,7 @@ class WaitlistStore:
     # ------------------------------------------------------------------ offers
     def create_offer(self, offer_id, slot_id, patient_id, now, expires_at):
         item = {"offer_id": offer_id, "slot_id": slot_id, "patient_id": patient_id, "status": LIVE,
-                "created_at": iso(now), "expires_at": epoch(expires_at), "expires_at_utc": iso(expires_at),
-                "purge_at": epoch(expires_at) + PURGE_AFTER_SECONDS}
+                "created_at": iso(now), "expires_at": epoch(expires_at), "expires_at_utc": iso(expires_at)}
         self.offers.put_item(Item=item, ConditionExpression="attribute_not_exists(#o)",
                              ExpressionAttributeNames={"#o": "offer_id"})
         return item
@@ -158,10 +154,15 @@ class WaitlistStore:
         item = self.offers.get_item(Key={"offer_id": offer_id}, ConsistentRead=True).get("Item")
         return _clean(item) if item else None
 
-    def transition(self, offer_id, expected, new, not_after=None, not_before=None):
-        """Conditional status change. not_after: only while expires_at > that epoch (accept);
-        not_before: only once expires_at <= that epoch (the sweeper). Returns True when THIS caller won."""
-        condition, names, values = "#st = :old", {"#st": "status"}, {":old": expected, ":new": new}
+    def delete_offer(self, offer_id, not_after=None, not_before=None):
+        """Delete a LIVE offer conditionally.
+
+        not_after: accept/delete only while expires_at > this epoch.
+        not_before: expiry/delete only once expires_at <= this epoch.
+        """
+        condition = "#st = :live"
+        names = {"#st": "status"}
+        values = {":live": LIVE}
         if not_after is not None:
             condition += " AND #e > :t"
             names["#e"], values[":t"] = "expires_at", int(not_after)
@@ -169,9 +170,12 @@ class WaitlistStore:
             condition += " AND #e <= :t"
             names["#e"], values[":t"] = "expires_at", int(not_before)
         try:
-            self.offers.update_item(Key={"offer_id": offer_id}, UpdateExpression="SET #st = :new",
-                                    ConditionExpression=condition, ExpressionAttributeNames=names,
-                                    ExpressionAttributeValues=values)
+            self.offers.delete_item(
+                Key={"offer_id": offer_id},
+                ConditionExpression=condition,
+                ExpressionAttributeNames=names,
+                ExpressionAttributeValues=values,
+            )
             return True
         except Exception as exc:  # noqa: BLE001
             if is_conditional_failure(exc):
@@ -203,10 +207,12 @@ class WaitlistStore:
 
     # ------------------------------------------------------------------ closing a slot
     def close_slot(self, slot_id, now=None):
-        """The doctor cancelled the slot: cancel every live offer, empty the queue. Returns how many seats were held."""
+        """The doctor cancelled the slot: delete every live offer and empty the queue.
+        Returns how many seats were held.
+        """
         held = 0
         for offer in self.live_offers_for_slot(slot_id):
-            if self.transition(offer["offer_id"], LIVE, CANCELLED):
+            if self.delete_offer(offer["offer_id"]):
                 held += 1
         for entry in self.entries_for_slot(slot_id):
             self.remove(slot_id, entry["patient_id"])

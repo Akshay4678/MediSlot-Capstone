@@ -28,7 +28,7 @@ def list_(ctx):
         return 200, {"items": [_row(r) for r in cur.fetchall()]}
 
 
-BOOKING_CHOICES = ("keep",)
+BOOKING_CHOICES = ("keep", "cancel")
 
 
 def _booked_appointments(conn, doctor_id, day, now_utc):
@@ -57,7 +57,7 @@ def create(ctx):
     choice = ctx.body.get("existing_bookings")
     choice = str(choice).strip().lower() if choice not in (None, "") else ""
     if choice and choice not in BOOKING_CHOICES:
-        raise ApiError(400, "INVALID_FIELD", "existing_bookings must be 'keep'.")
+        raise ApiError(400, "INVALID_FIELD", "existing_bookings must be 'keep' or 'cancel'.")
 
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
     booked = _booked_appointments(ctx.conn, doctor["doctor_id"], day, now_utc)
@@ -76,6 +76,28 @@ def create(ctx):
         if exc.args and exc.args[0] == 1062:
             raise ApiError(409, "BLACKOUT_EXISTS", "That date is already blacked out.") from None
         raise
+
+    if choice == "cancel":
+        # Cancel every future slot on the blackout date, refund confirmed patients,
+        # clear that slot's waitlist/hold, release DynamoDB seats, and remove the
+        # materialised slot rows. The blackout row is kept so the materialiser
+        # will never recreate them while the date is blacked out.
+        from application.booking import service as booking
+        from application.booking.deps import default_deps
+
+        deps = getattr(ctx, "deps", None) or default_deps()
+        summary = booking.cancel_slots_for_blackout(
+            ctx.conn, deps, doctor["doctor_id"], day, reason or "Cancelled by doctor for blackout",
+            datetime.now(timezone.utc).replace(tzinfo=None),
+        )
+        return 201, {
+            "blackout": {"blackout_id": blackout_id, "blackout_date": day.isoformat(), "reason": reason or ""},
+            "slots_blocked": summary["slots_cancelled"],
+            "slots_with_bookings": summary["slots_with_bookings"],
+            "appointments_kept": 0,
+            "appointments_cancelled": summary["appointments_cancelled"],
+            "slots_removed": summary["slots_removed"],
+        }
 
     blocked, with_bookings = slots.block_date(ctx.conn, doctor["doctor_id"], day)
     return 201, {"blackout": {"blackout_id": blackout_id, "blackout_date": day.isoformat(), "reason": reason or ""},

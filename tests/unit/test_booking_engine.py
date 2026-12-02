@@ -126,13 +126,13 @@ def test_cannot_book_the_same_slot_twice(conn, deps):
     assert deps.slot_table.items["camp"]["booked_count"] == 1  # the rejected attempt took no seat
 
 
-def test_overlapping_appointments_are_rejected_but_back_to_back_is_fine(conn, deps):
-    add_slot(conn.db, "d1-a", START, minutes=30)
-    add_slot(conn.db, "d2-overlap", START + timedelta(minutes=15), doctor="d2")
-    add_slot(conn.db, "d2-next", START + timedelta(minutes=30), doctor="d2")
+def test_overlapping_appointments_are_allowed_across_doctors_but_rejected_with_the_same_doctor(conn, deps):
+    add_slot(conn.db, "d1-a", START, minutes=30, doctor="d1")
+    add_slot(conn.db, "d2-overlap", START + timedelta(minutes=15), minutes=30, doctor="d2")
+    add_slot(conn.db, "d1-overlap", START + timedelta(minutes=15), minutes=30, doctor="d1")
     book(conn, deps, slot="d1-a")
-    assert code(lambda: book(conn, deps, slot="d2-overlap")) == (409, "TIME_CONFLICT")
-    assert book(conn, deps, slot="d2-next")[0] == 201  # starts exactly when the first one ends
+    assert book(conn, deps, slot="d2-overlap")[0] == 201
+    assert code(lambda: book(conn, deps, slot="d1-overlap")) == (409, "TIME_CONFLICT")
 
 
 def test_at_most_three_upcoming_appointments_with_the_same_doctor(conn, deps):

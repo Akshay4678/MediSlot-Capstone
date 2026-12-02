@@ -109,7 +109,7 @@ Resources:
         - Key: Environment
           Value: !Ref EnvironmentName
 
-  # PK offer_id. status LIVE|ACCEPTED|EXPIRED|CANCELLED, changed only with conditional writes; purge_at is the TTL.
+  # PK offer_id. Only LIVE offers are stored; terminal outcomes are deleted after completion/expiry.
   HoldOffersTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -155,9 +155,6 @@ Resources:
               KeyType: RANGE
           Projection:
             ProjectionType: ALL
-      TimeToLiveSpecification:
-        AttributeName: purge_at
-        Enabled: true
       SSESpecification:
         SSEEnabled: true
       PointInTimeRecoverySpecification:

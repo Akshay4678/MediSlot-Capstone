@@ -229,12 +229,15 @@ def _check_slot_and_patient(cur, deps, patient_id, slot, now):
                 (patient_id, slot["slot_id"]))
     if _count(cur.fetchone()):
         raise ApiError(409, "ALREADY_BOOKED", "You already have an appointment in this slot.")
+    # A patient may book overlapping times with different doctors (for example,
+    # separate appointments for family members). Overlap is blocked only when the
+    # existing appointment is with the same doctor.
     cur.execute(
-        "SELECT COUNT(*) AS n FROM appointments WHERE patient_id = %s AND status = 'CONFIRMED' "
-        "AND starts_at_utc < %s AND ends_at_utc > %s",
-        (patient_id, end, start))
+        "SELECT COUNT(*) AS n FROM appointments WHERE patient_id = %s AND doctor_id = %s "
+        "AND status = 'CONFIRMED' AND starts_at_utc < %s AND ends_at_utc > %s",
+        (patient_id, slot["doctor_id"], end, start))
     if _count(cur.fetchone()):
-        raise ApiError(409, "TIME_CONFLICT", "You already have an appointment that overlaps this time.")
+        raise ApiError(409, "TIME_CONFLICT", "You already have an appointment with this doctor that overlaps this time.")
     limit = rules.max_upcoming_per_doctor()
     cur.execute(
         "SELECT COUNT(*) AS n FROM appointments WHERE patient_id = %s AND doctor_id = %s "
@@ -550,6 +553,53 @@ def slot_closed(deps, doctor_id, slot_id, cancelled, conn=None):
         if conn is not None:
             detail = enrich(detail, appointment_context(conn, appt["appointment_id"]))
         deps.events.publish(events.APPOINTMENT_CANCELLED, detail)
+
+
+def cancel_slots_for_blackout(conn, deps, doctor_id, local_date, reason, now):
+    """Cancel every future slot on a blackout date, remove the slot rows, and clear waitlist state.
+
+    RDS cancellation/refunds happen in one transaction. After commit, the DynamoDB seat
+    counters and waitlist/hold-offer records are cleaned up through slot_closed().
+    The materialised slot rows are then gone, so the blackout itself is the record that
+    prevents the slot materialiser from recreating them.
+    """
+    cancelled_by_slot = []
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT slot_id FROM materialised_slots "
+            "WHERE doctor_id = %s AND `date` = %s AND start_utc > %s "
+            "AND status IN ('OPEN', 'FULL', 'BLOCKED') "
+            "ORDER BY start_utc",
+            (doctor_id, local_date, now),
+        )
+        slot_rows = cur.fetchall()
+
+        for row in slot_rows:
+            slot_id = row["slot_id"]
+            cancelled = close_slot_rows(cur, slot_id, reason, now)
+            cancelled_by_slot.append((slot_id, cancelled))
+            # The blackout row is authoritative for this date, so these future
+            # materialised rows no longer need to exist.
+            cur.execute("DELETE FROM materialised_slots WHERE slot_id = %s", (slot_id,))
+
+    conn.commit()
+
+    appointments_cancelled = 0
+    slots_with_bookings = 0
+    slots_removed = 0
+    for slot_id, cancelled in cancelled_by_slot:
+        if cancelled:
+            slots_with_bookings += 1
+            appointments_cancelled += len(cancelled)
+        slots_removed += 1
+        slot_closed(deps, doctor_id, slot_id, cancelled, conn)
+
+    return {
+        "slots_cancelled": len(cancelled_by_slot),
+        "slots_removed": slots_removed,
+        "slots_with_bookings": slots_with_bookings,
+        "appointments_cancelled": appointments_cancelled,
+    }
 
 
 def cancel_slot_by_doctor(conn, deps, user_id, body):

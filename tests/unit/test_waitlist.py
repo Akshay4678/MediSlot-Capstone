@@ -145,7 +145,7 @@ def test_a_freed_seat_without_a_queue_simply_reopens(world):
 
 def test_patients_who_cannot_book_the_slot_are_skipped(world):
     conn, deps = world
-    add_slot(conn.db, "clash", START, capacity=1, doctor="d2")   # same time, other doctor
+    add_slot(conn.db, "clash", START, capacity=1, doctor="d1")   # same doctor/time: patient cannot take both
     appt = full_slot(conn, deps)
     queue_up(conn, deps, ["u-2", "u-3"])
     service.book(conn, deps, "u-2", {"slot_id": "clash"}, None)    # u-2 now has an overlapping appointment
@@ -276,16 +276,16 @@ def test_accept_and_expiry_racing_have_exactly_one_winner(world):
     service.cancel_by_patient(conn, deps, "u-1", appt)
     offer = live(deps)[0]
     deps.clock.now = deps.clock.now.replace(microsecond=0)
-    deps.clock.now += timedelta(minutes=14)
-    # the sweeper claims the expiry first (as if it ran a split second before the accept)
-    assert deps.waitlist.transition(offer["offer_id"], wl.LIVE, wl.EXPIRED)
-    assert code(lambda: waitlist.accept(conn, deps, "u-2", offer["offer_id"])) == (409, "OFFER_EXPIRED")
+    deps.clock.now += timedelta(minutes=16)
+    # the sweeper deletes the live offer first (as if it ran after the hold expired)
+    assert deps.waitlist.delete_offer(offer["offer_id"], not_before=wl.epoch(deps.clock.now)) is True
+    assert code(lambda: waitlist.accept(conn, deps, "u-2", offer["offer_id"])) == (404, "OFFER_NOT_FOUND")
     assert conn.q("SELECT COUNT(*) FROM appointments WHERE patient_id = 'p-2'") == [(0,)]
 
 
 def test_a_patient_who_cannot_take_the_seat_after_all_passes_it_on(world):
     conn, deps = world
-    add_slot(conn.db, "clash", START, capacity=1, doctor="d2")
+    add_slot(conn.db, "clash", START, capacity=1, doctor="d1")
     appt = full_slot(conn, deps)
     queue_up(conn, deps, ["u-2", "u-3"])
     service.cancel_by_patient(conn, deps, "u-1", appt)
@@ -368,10 +368,18 @@ def test_if_the_offer_cannot_be_created_the_patient_is_waiting_again_and_the_sea
     assert waitlist.offer_next(conn, deps, "slot")["patient_id"] == "p-2"   # the retry (SQS path) can still offer it
 
 
-def test_an_offer_row_is_purged_one_day_after_it_ends_not_a_week(world):
+def test_hold_offer_has_no_terminal_status_or_purge_ttl(world):
     conn, deps = world
     appt = full_slot(conn, deps)
     queue_up(conn, deps, ["u-2"])
     service.cancel_by_patient(conn, deps, "u-1", appt)
     offer = live(deps)[0]
-    assert offer["purge_at"] - offer["expires_at"] == 24 * 3600
+    assert offer["status"] == wl.LIVE
+    assert "purge_at" not in offer
+
+    # Once accepted, the appointment is the durable record and the offer row is removed.
+    status, body = waitlist.accept(conn, deps, "u-2", offer["offer_id"])
+    assert status == 201
+    assert live(deps) == []
+    assert conn.q("SELECT COUNT(*) FROM appointments WHERE idempotency_key = ?",
+                  f"offer-{offer['offer_id']}") == [(1,)]

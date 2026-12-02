@@ -11,13 +11,19 @@
     {% for a in pending.appointments %}<tr><td>{{ a.time }}</td><td>{{ a.type_name }}</td><td>{{ a.patient_name }}</td></tr>{% endfor %}
   </table>
   {% endif %}
-  <p class="muted">Either way, no new patient can book that day once it is blacked out.</p>
+  <p class="muted">Choose whether existing appointments are kept or cancelled before the blackout is added.</p>
   <form method="post">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
     <input type="hidden" name="blackout_date" value="{{ pending.blackout_date }}">
     <input type="hidden" name="reason" value="{{ pending.reason }}">
     <p class="actions">
-      <button type="submit" name="existing_bookings" value="keep">Keep these appointments and block new bookings</button>
+      <button type="submit" name="existing_bookings" value="cancel" class="danger"
+              onclick="return confirm('Cancel every future slot on this date, cancel/refund booked appointments, clear waitlists and remove the slots?');">
+        Cancel all slots and add blackout
+      </button>
+      <button type="submit" name="existing_bookings" value="keep">
+        Keep appointments and add blackout
+      </button>
       <a href="{{ url_for('doctor.blackouts') }}">Do nothing</a>
     </p>
   </form>

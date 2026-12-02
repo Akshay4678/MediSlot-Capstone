@@ -99,7 +99,7 @@ def leave(conn, deps, user_id, slot_id):
     offer = store.live_offer_for(slot_id, patient_id) if entry.get("status") == wl.OFFERED else None
     store.remove(slot_id, patient_id)
     handed_over = False
-    if offer and store.transition(offer["offer_id"], wl.LIVE, wl.CANCELLED):
+    if offer and store.delete_offer(offer["offer_id"]):
         _hand_over_seat(conn, deps, slot_id, now)
         handed_over = True
     return 200, {"slot_id": slot_id, "left": True, "seat_passed_on": handed_over}
@@ -254,36 +254,56 @@ def _hand_over_seat(conn, deps, slot_id, now):
 
 # ----------------------------------------------------------------------------- accepting an offer
 def accept(conn, deps, user_id, offer_id):
-    """POST /waitlist-offers/{offerId}/accept : turn the hold into a confirmed appointment."""
+    """POST /waitlist-offers/{offerId}/accept : turn the live hold into a confirmed appointment.
+
+    HoldOffersTable contains only LIVE offers. The terminal accepted record is the
+    appointment itself, using idempotency_key = offer-<offer_id>. A second accept
+    can therefore replay the appointment even after the offer row was deleted.
+    """
     store, now = _require_store(deps), deps.now()
     with conn.cursor() as cur:
         patient_id = _patient_id(cur, user_id)
     conn.rollback()
+    key = f"offer-{offer_id}"
+
+    # Accepted offers are not retained in DynamoDB. Replay from the durable RDS appointment.
+    with conn.cursor() as cur:
+        cur.execute(_APPT_SELECT + "WHERE a.patient_id = %s AND a.idempotency_key = %s", (patient_id, key))
+        row = cur.fetchone()
+    conn.rollback()
+    if row:
+        from application.booking.service import _view
+        # Best-effort cleanup if an old LIVE row survived a successful appointment commit.
+        store.delete_offer(str(offer_id))
+        return 200, {"appointment": _view(row, now), "idempotent_replay": True}
+
     offer = store.get_offer(str(offer_id))
     if not offer or offer["patient_id"] != patient_id:
         raise ApiError(404, "OFFER_NOT_FOUND", "Offer was not found.")
-    key = f"offer-{offer['offer_id']}"
-    if offer["status"] == wl.ACCEPTED:  # a retried request: return the appointment that was created
-        with conn.cursor() as cur:
-            cur.execute(_APPT_SELECT + "WHERE a.patient_id = %s AND a.idempotency_key = %s", (patient_id, key))
-            row = cur.fetchone()
-        conn.rollback()
-        if row:
-            from application.booking.service import _view
-            return 200, {"appointment": _view(row, now), "idempotent_replay": True}
-    if offer["status"] != wl.LIVE or offer["expires_at"] <= wl.epoch(now):
-        raise ApiError(409, "OFFER_EXPIRED", "This offer has expired or is no longer available.")
-    if not store.transition(offer["offer_id"], wl.LIVE, wl.ACCEPTED, not_after=wl.epoch(now)):
+    if offer["expires_at"] <= wl.epoch(now):
         raise ApiError(409, "OFFER_EXPIRED", "This offer has expired or is no longer available.")
 
     slot_id, appointment_id = offer["slot_id"], new_id()
+
     try:
+        # Lock the slot row while the offer is consumed. The expiry sweeper uses the
+        # same lock before deleting a due offer, so accept and expiry cannot both win.
         with conn.cursor() as cur:
-            cur.execute("SELECT patient_id FROM patients WHERE patient_id = %s FOR UPDATE", (patient_id,))
+            cur.execute("SELECT slot_id FROM materialised_slots WHERE slot_id = %s FOR UPDATE", (slot_id,))
+            if not cur.fetchone():
+                raise ApiError(409, "SLOT_UNAVAILABLE", "This slot is no longer available.")
+
+            # Re-read after the slot lock: the offer may have been deleted by the sweeper.
+            current = store.get_offer(str(offer_id))
+            if not current or current["patient_id"] != patient_id:
+                raise ApiError(409, "OFFER_EXPIRED", "This offer has expired or is no longer available.")
+            if current["expires_at"] <= wl.epoch(now):
+                raise ApiError(409, "OFFER_EXPIRED", "This offer has expired or is no longer available.")
+
             slot = _load_slot(cur, slot_id)
             if slot is None or slot["status"] in ("BLOCKED", "CLOSED"):
                 raise ApiError(409, "SLOT_UNAVAILABLE", "This slot is no longer available.")
-            probe = dict(slot, status="OPEN", booked_count=0)  # the seat is already ours: check only the patient rules
+            probe = dict(slot, status="OPEN", booked_count=0)  # the seat is already held
             _check_slot_and_patient(cur, deps, patient_id, probe, now)
             cur.execute(
                 "INSERT INTO appointments (appointment_id, patient_id, doctor_id, slot_id, consultation_type_id, status, "
@@ -295,17 +315,27 @@ def accept(conn, deps, user_id, offer_id):
         conn.commit()
     except Exception as exc:
         _safe(conn.rollback)
-        # The patient cannot take the seat after all: it must not stay blocked, so it moves on.
-        if store.transition(offer["offer_id"], wl.ACCEPTED, wl.EXPIRED):
-            store.remove(slot_id, patient_id)
-            _hand_over_seat(conn, deps, slot_id, now)
-        if isinstance(exc, ApiError):
-            raise
         if type(exc).__name__ == "IntegrityError":
-            raise ApiError(409, "ALREADY_BOOKED", "You already have an appointment in this slot.") from None
+            # Another request with the same offer idempotency key won.
+            with conn.cursor() as cur:
+                cur.execute(_APPT_SELECT + "WHERE a.patient_id = %s AND a.idempotency_key = %s", (patient_id, key))
+                row = cur.fetchone()
+            conn.rollback()
+            if row:
+                from application.booking.service import _view
+                store.delete_offer(str(offer_id))
+                return 200, {"appointment": _view(row, now), "idempotent_replay": True}
+        if isinstance(exc, ApiError):
+            # The seat cannot be accepted; remove the live offer and pass the held seat on.
+            if store.delete_offer(str(offer_id)):
+                store.remove(slot_id, patient_id)
+                _hand_over_seat(conn, deps, slot_id, now)
+            raise
         raise
 
-    store.remove(slot_id, patient_id)  # leaves the waitlist
+    # Appointment is now durable. Remove the temporary offer and waitlist entry.
+    store.delete_offer(str(offer_id), not_after=wl.epoch(now))
+    store.remove(slot_id, patient_id)
     deps.metrics.put("WaitlistPromotions", 1)
     deps.metrics.put("BookingsConfirmed", 1)
     with conn.cursor() as cur:
@@ -322,26 +352,59 @@ def accept(conn, deps, user_id, offer_id):
 
 # ----------------------------------------------------------------------------- the expiry sweeper
 def sweep_expired(conn, deps):
-    """Every minute: LIVE offers whose hold ran out become EXPIRED and their seat moves to the next patient.
+    """Every minute: delete due LIVE offers and pass their held seat to the next patient.
 
-    Safe to run twice (or twice at once): the LIVE -> EXPIRED write is conditional, so each offer is
-    expired by exactly one run, and an offer accepted a moment earlier is left alone.
+    Terminal offer states are not stored. The appointment row is the durable record
+    for an accepted offer; expired offers are simply deleted after the seat is handed on.
     """
     store, now = _require_store(deps), deps.now()
     expired = passed_on = 0
     for offer in store.due_offers(now):
-        if not store.transition(offer["offer_id"], wl.LIVE, wl.EXPIRED, not_before=wl.epoch(now)):
+        slot_id, patient_id, offer_id = offer["slot_id"], offer["patient_id"], offer["offer_id"]
+
+        # Coordinate expiry with accept() using the same RDS slot lock.
+        with conn.cursor() as cur:
+            cur.execute("SELECT slot_id FROM materialised_slots WHERE slot_id = %s FOR UPDATE", (slot_id,))
+            if not cur.fetchone():
+                # Slot was removed/cancelled. Delete the orphaned live offer and queue entry.
+                deleted = store.delete_offer(offer_id, not_before=wl.epoch(now))
+                conn.commit()
+                if deleted:
+                    store.remove(slot_id, patient_id)
+                continue
+
+            current = store.get_offer(offer_id)
+            if not current or current["expires_at"] > wl.epoch(now):
+                conn.rollback()
+                continue
+
+            # If accept committed while this offer was still live, keep the appointment
+            # and only remove the stale offer/queue row. Do not hand the seat to anyone else.
+            cur.execute(
+                "SELECT appointment_id FROM appointments "
+                "WHERE patient_id = %s AND idempotency_key = %s AND status = 'CONFIRMED'",
+                (patient_id, f"offer-{offer_id}"),
+            )
+            accepted = cur.fetchone() is not None
+            deleted = store.delete_offer(offer_id, not_before=wl.epoch(now))
+            conn.commit()
+
+        if not deleted:
             continue
+
+        store.remove(slot_id, patient_id)
+        if accepted:
+            continue
+
         expired += 1
-        store.remove(offer["slot_id"], offer["patient_id"])
         deps.metrics.put("OffersExpired", 1)
         deps.events.publish(events.WAITLIST_OFFER_EXPIRED, enrich({
-            "offer_id": offer["offer_id"], "slot_id": offer["slot_id"], "patient_id": offer["patient_id"]},
-            slot_context(conn, offer["slot_id"])))
+            "offer_id": offer_id, "slot_id": slot_id, "patient_id": patient_id},
+            slot_context(conn, slot_id)))
         try:
-            if _hand_over_seat(conn, deps, offer["slot_id"], now):
+            if _hand_over_seat(conn, deps, slot_id, now):
                 passed_on += 1
-        except Exception:  # noqa: BLE001 - one broken slot must not stop the sweep; the next run retries nothing
-            log.exception("could not pass on the seat of %s", offer["slot_id"])
+        except Exception:  # noqa: BLE001 - one broken slot must not stop the sweep; the next run retries on the next invocation
+            log.exception("could not pass on the seat of %s", slot_id)
             _safe(conn.rollback)
     return {"expired": expired, "passed_on": passed_on}

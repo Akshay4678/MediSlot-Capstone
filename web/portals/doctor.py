@@ -694,7 +694,7 @@ def blackouts():
                     "",
                 )
 
-                if choice == "keep":
+                if choice in ("keep", "cancel"):
                     payload["existing_bookings"] = choice
 
                 result = api_client.call(
@@ -703,11 +703,17 @@ def blackouts():
                     payload,
                 )
 
-                parts = [
-                    f"Blackout added; "
-                    f"{result['slots_blocked']} slot(s) blocked "
-                    f"(no new bookings)."
-                ]
+                if choice == "cancel":
+                    parts = [
+                        f"Blackout added; {result.get('slots_removed', result['slots_blocked'])} slot(s) removed "
+                        f"and {result.get('appointments_cancelled', 0)} appointment(s) cancelled/refunded."
+                    ]
+                else:
+                    parts = [
+                        f"Blackout added; "
+                        f"{result['slots_blocked']} slot(s) blocked "
+                        f"(no new bookings)."
+                    ]
 
                 if result.get("appointments_kept"):
                     parts.append(

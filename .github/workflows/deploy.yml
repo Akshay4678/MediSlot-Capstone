@@ -37,7 +37,7 @@ jobs:
     environment:
       name: ${{ github.event.inputs.environment || 'dev' }}
 
-    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/milestone-')
+    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/milestone-') || github.ref == 'refs/heads/tempoprbranch'
 
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
@@ -1197,7 +1197,7 @@ jobs:
     needs: deploy-infrastructure
     environment:
       name: ${{ github.event.inputs.environment || 'dev' }}
-    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/milestone-')
+    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/milestone-') || github.ref == 'refs/heads/tempoprbranch'
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
       PROJECT_NAME: medislot
@@ -1448,7 +1448,7 @@ jobs:
     needs: [deploy-infrastructure, deploy-web]
     environment:
       name: ${{ github.event.inputs.environment || 'dev' }}
-    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/milestone-')
+    if: github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/heads/milestone-') || github.ref == 'refs/heads/tempoprbranch'
     env:
       AWS_REGION: ${{ vars.AWS_REGION }}
       PROJECT_NAME: medislot

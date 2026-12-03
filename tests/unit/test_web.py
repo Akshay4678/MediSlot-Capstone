@@ -304,7 +304,7 @@ class FakeApi:
                                       "total_refunded": 375.0})
 
         if path == "/doctors/d9/slots" and method == "GET":
-            if (params or {}).get("to", "") > "2027":
+            if (params or {}).get("to", "") > "2028":  # only the far-future test date is outside the window (stays valid as today moves)
                 return FakeResponse(400, {"error": "OUTSIDE_BOOKING_WINDOW",
                                           "message": "Slots can only be viewed up to 2026-12-23 (30 days ahead)."})
             slot = {"slot_id": "slot#1", "date": "2026-11-13", "start_time": "09:00", "end_time": "09:30",

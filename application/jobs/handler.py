@@ -39,16 +39,22 @@ def lambda_handler(event, context, deps=None, conn_factory=get_connection, dispa
             return _seat_freed(conn, deps, event["Records"])
         job = event.get("job")
         if job == "expire_offers":
-            return waitlist.sweep_expired(conn, deps)
+            return _logged(job, waitlist.sweep_expired(conn, deps))
         if job == "reminders":
-            return reminders.run(conn, deps, dispatch_log or _dispatch_log(deps))
+            return _logged(job, reminders.run(conn, deps, dispatch_log or _dispatch_log(deps)))
         if job in ("attendance", "no_shows"):  # "no_shows" is the old name of the same schedule
-            return attendance.run(conn, deps)
+            return _logged("attendance", attendance.run(conn, deps))
         if job == "subscribe_users":  # one-off / repair: e-mail subscriptions for every existing patient and doctor
             return subscriptions.subscribe_all(conn)
         raise ValueError(f"unknown job {job!r}")
     finally:
         conn.close()
+
+
+def _logged(job, result):
+    """One greppable line per job run (JOB_RESULT job=<name> result=<what it returned>)."""
+    log.info("JOB_RESULT job=%s result=%s", job, result)
+    return result
 
 
 def _seat_freed(conn, deps, records):

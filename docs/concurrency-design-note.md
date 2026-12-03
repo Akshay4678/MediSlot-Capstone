@@ -34,7 +34,7 @@ meaningful: it cannot be zero by accident of serialisation.
 ## Order of operations in a booking
 1. Validate body and `Idempotency-Key` header. 2. `IdempotencyStore.begin` (NEW / REPLAY / 409 in progress / 422 key reused).
 3. RDS: lock patient row, validate slot (exists, OPEN, not started, inside booking window), patient rules (max 3 upcoming
-with a doctor, no overlap, not already booked).
+with a doctor, no overlap with the same doctor (different doctors may overlap), not already booked).
 4. DynamoDB: reserve the seat (OCC above). 5. RDS: insert appointment (+ slot `booked_count`, status FULL when full), **commit**.
 6. Only after commit: publish `AppointmentBooked`, emit metrics, mark idempotency COMPLETED.
 If step 5 fails the seat is released (`booked_count - 1 IF booked_count >= 1`, version bumped) and the key abandoned.

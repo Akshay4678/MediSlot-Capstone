@@ -82,6 +82,7 @@ def join(conn, deps, user_id, slot_id):
     except Exception:
         _safe(conn.rollback)
         raise
+    log.info("WAITLIST_JOINED slot=%s patient=%s waitlists_now=%d", slot_id, patient_id, len(mine) + 1)
     # A seat may have been freed between our check and our join: no event will come for it, so look now.
     offer_next(conn, deps, slot_id)
     return 201, {"waitlist": _entry_view(conn, deps, patient_id, store.get_entry(slot_id, patient_id), now)}
@@ -195,6 +196,7 @@ def _issue(conn, deps, slot, waiters, now, rds_counted):
             _safe(_release_seat, conn, deps, slot_id)  # ... and the seat they would have held is given back
             raise
         deps.metrics.put("OffersIssued", 1)
+        log.info("OFFER_ISSUED offer=%s slot=%s patient=%s expires_at=%s", offer_id, slot_id, patient_id, wl.iso(expires))
         deps.events.publish(events.WAITLIST_OFFER_ISSUED, enrich({
             "offer_id": offer_id, "slot_id": slot_id, "patient_id": patient_id, "doctor_id": slot["doctor_id"],
             "expires_at_utc": wl.iso(expires) + "Z", "starts_at_utc": fmt_utc(_dt(slot["start_utc"])),
@@ -325,6 +327,8 @@ def accept(conn, deps, user_id, offer_id):
                 from application.booking.service import _view
                 store.delete_offer(str(offer_id))
                 return 200, {"appointment": _view(row, now), "idempotent_replay": True}
+        log.warning("OFFER_ACCEPT_FAILED offer=%s slot=%s patient=%s reason=%s", offer_id, slot_id, patient_id,
+                    getattr(exc, "code", type(exc).__name__))
         if isinstance(exc, ApiError):
             # The seat cannot be accepted; remove the live offer and pass the held seat on.
             if store.delete_offer(str(offer_id)):
@@ -334,6 +338,7 @@ def accept(conn, deps, user_id, offer_id):
         raise
 
     # Appointment is now durable. Remove the temporary offer and waitlist entry.
+    log.info("OFFER_ACCEPTED offer=%s slot=%s patient=%s appointment=%s", offer_id, slot_id, patient_id, appointment_id)
     store.delete_offer(str(offer_id), not_after=wl.epoch(now))
     store.remove(slot_id, patient_id)
     deps.metrics.put("WaitlistPromotions", 1)
@@ -397,6 +402,7 @@ def sweep_expired(conn, deps):
             continue
 
         expired += 1
+        log.info("OFFER_EXPIRED offer=%s slot=%s patient=%s (hold ran out, seat passes to the next patient)", offer_id, slot_id, patient_id)
         deps.metrics.put("OffersExpired", 1)
         deps.events.publish(events.WAITLIST_OFFER_EXPIRED, enrich({
             "offer_id": offer_id, "slot_id": slot_id, "patient_id": patient_id},
@@ -407,4 +413,6 @@ def sweep_expired(conn, deps):
         except Exception:  # noqa: BLE001 - one broken slot must not stop the sweep; the next run retries on the next invocation
             log.exception("could not pass on the seat of %s", slot_id)
             _safe(conn.rollback)
+    if expired:
+        log.info("SWEEP_EXPIRED_DONE expired=%d passed_on=%d", expired, passed_on)
     return {"expired": expired, "passed_on": passed_on}

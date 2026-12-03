@@ -204,3 +204,29 @@ def test_cancel_all_slots_adds_blackout_cancels_appointments_clears_slots(conn):
     assert conn.q("SELECT COUNT(*) FROM blackout_dates")[0][0] == 1
     assert conn.q("SELECT COUNT(*) FROM materialised_slots")[0][0] == 0
     assert conn.q("SELECT COUNT(*) FROM appointments WHERE status = 'CANCELLED_BY_DOCTOR'")[0][0] == 3
+
+
+def test_cancel_choice_on_a_day_without_bookings_removes_the_slots_and_adds_the_blackout(conn):
+    conn.db.execute("DELETE FROM appointments")
+    conn.db.execute("UPDATE materialised_slots SET booked_count = 0, status = 'OPEN'")
+    deps = SimpleNamespace(waitlist=_NoopWaitlist(), slots=_NoopSlots(), metrics=_NoopMetrics(), events=_NoopEvents())
+
+    status, body = blackouts.create(ctx_for(conn, existing_bookings="cancel", _deps=deps))
+
+    assert status == 201
+    assert body["appointments_cancelled"] == 0 and body["slots_removed"] == 3
+    assert conn.q("SELECT COUNT(*) FROM materialised_slots")[0][0] == 0
+    assert conn.q("SELECT COUNT(*) FROM blackout_dates")[0][0] == 1
+
+
+def test_cancel_choice_leaves_other_days_and_other_doctors_alone(conn):
+    make_slot(conn, "next-day", capacity=1, booked=1, day=DAY + timedelta(days=1))
+    conn.db.execute("UPDATE materialised_slots SET doctor_id = 'other' WHERE slot_id = 'single'")
+    conn.db.execute("UPDATE appointments SET doctor_id = 'other' WHERE slot_id = 'single'")
+    deps = SimpleNamespace(waitlist=_NoopWaitlist(), slots=_NoopSlots(), metrics=_NoopMetrics(), events=_NoopEvents())
+
+    blackouts.create(ctx_for(conn, existing_bookings="cancel", _deps=deps))
+
+    assert set(statuses(conn)) == {"next-day", "single"}
+    assert conn.q("SELECT COUNT(*) FROM appointments WHERE status = 'CONFIRMED'")[0][0] == 2
+

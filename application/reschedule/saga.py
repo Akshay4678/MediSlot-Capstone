@@ -8,7 +8,7 @@ Why a saga
 
 The steps, in order
   1 validate           read-only. Owner, CONFIRMED, fewer than 2 reschedules, at least 6 hours to the start,
-                       same doctor, target in the future, bookable, no overlap. Nothing has changed yet.
+                       same doctor, target in the future, bookable, no overlap with another appointment of the same doctor. Nothing has changed yet.
   2 claim_target       take ONE seat of the TARGET slot (the normal booking gate, SlotStore.reserve).
                        Full -> the saga ends here, the original appointment was never touched.
   3 move_appointment   ONE RDS transaction: the appointment row now points at the target slot, the two slot
@@ -53,6 +53,7 @@ class SagaRejected(Exception):
 
 
 def _reject(exc):
+    log.info("RESCHEDULE_REJECTED code=%s", exc.code)
     return SagaRejected(exc.status, exc.code, exc.message)
 
 
@@ -91,6 +92,7 @@ def validate(conn, deps, state):
         conn.rollback()
         raise _reject(exc) from None
     conn.rollback()
+    log.info("RESCHEDULE_VALIDATED appointment=%s patient=%s from=%s to=%s", appointment_id, patient_id, appt["slot_id"], target_id)
     return dict(state, patient_id=patient_id, doctor_id=appt["doctor_id"], original_slot_id=appt["slot_id"],
                 target_capacity=int(target["capacity"]),
                 original={"consultation_type_id": appt["consultation_type_id"], "starts_at_utc": fmt_utc(start),
@@ -115,11 +117,14 @@ def _check_target(cur, patient_id, target, appt, now):
                 (patient_id, target["slot_id"]))
     if _count(cur.fetchone()):
         raise ApiError(409, "ALREADY_BOOKED", "You already have an appointment in that slot.")
-    cur.execute("SELECT COUNT(*) AS n FROM appointments WHERE patient_id = %s AND status = 'CONFIRMED' "
+    # Same rule as booking: overlapping times with DIFFERENT doctors are allowed (a patient may book for family
+    # members); only an overlap with another appointment of the SAME doctor is refused.
+    cur.execute("SELECT COUNT(*) AS n FROM appointments WHERE patient_id = %s AND doctor_id = %s AND status = 'CONFIRMED' "
                 "AND appointment_id <> %s AND starts_at_utc < %s AND ends_at_utc > %s",
-                (patient_id, appt["appointment_id"], end, start))
+                (patient_id, target["doctor_id"], appt["appointment_id"], end, start))
     if _count(cur.fetchone()):
-        raise ApiError(409, "TIME_CONFLICT", "You already have another appointment that overlaps that time.")
+        log.info("reschedule %s refused: TIME_CONFLICT with another appointment of doctor %s", appt["appointment_id"], target["doctor_id"])
+        raise ApiError(409, "TIME_CONFLICT", "You already have another appointment with this doctor that overlaps that time.")
 
 
 # ----------------------------------------------------------------------------- 2 claim the target seat
@@ -132,6 +137,8 @@ def claim_target(conn, deps, state):
         raise SagaRejected(409, "BOOKING_CONFLICT", "Too many people are booking that slot right now. Please try again.") from None
     if reservation.conflicts:
         deps.metrics.put("BookingConflictRetries", reservation.conflicts)
+    log.info("RESCHEDULE_TARGET_CLAIMED appointment=%s target=%s dynamodb_booked_count=%s conflict_retries=%s",
+             state["appointment_id"], state["target_slot_id"], reservation.booked_count, reservation.conflicts)
     return dict(state, target_claimed=True)
 
 
@@ -166,12 +173,15 @@ def move_appointment(conn, deps, state):
         if type(exc).__name__ == "IntegrityError":
             raise SagaRejected(409, "ALREADY_BOOKED", "You already have an appointment in that slot.") from None
         raise
+    log.info("RESCHEDULE_MOVED appointment=%s from=%s to=%s (RDS committed)", appointment_id, original, target_id)
     return dict(state, moved=True)
 
 
 # ----------------------------------------------------------------------------- 4 release the original seat
 def release_original(conn, deps, state):
     deps.slots.release(state["original_slot_id"])
+    log.info("RESCHEDULE_ORIGINAL_RELEASED appointment=%s original=%s (DynamoDB seat given back)",
+             state["appointment_id"], state["original_slot_id"])
     return dict(state, original_released=True)
 
 
@@ -232,7 +242,9 @@ def compensate(conn, deps, state):
     if state.get("original_released"):  # cannot happen in the current order; kept so a reordering stays safe
         deps.slots.reserve(original, int(state.get("original_capacity", 1)))
     deps.metrics.put("ReschedulesCompensated", 1)
-    log.warning("reschedule of %s compensated (moved_back=%s)", appointment_id, moved_back)
+    log.warning("RESCHEDULE_COMPENSATED appointment=%s moved_back=%s target_seat_released=%s original_seat_restored=%s "
+                "(if original_seat_restored is False and the original was released, run a seat-count check)",
+                appointment_id, moved_back, bool(state.get("target_claimed")), bool(state.get("original_released")))
     return dict(state, compensated=True, moved_back=moved_back)
 
 

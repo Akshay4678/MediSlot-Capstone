@@ -135,6 +135,16 @@ def test_overlapping_appointments_are_allowed_across_doctors_but_rejected_with_t
     assert code(lambda: book(conn, deps, slot="d1-overlap")) == (409, "TIME_CONFLICT")
 
 
+def test_one_patient_can_book_two_doctors_at_exactly_the_same_time(conn, deps):
+    """For example a patient booking one doctor for themselves and another for a parent at the same time."""
+    add_slot(conn.db, "mine", START, minutes=30, doctor="d1")
+    add_slot(conn.db, "parents", START, minutes=30, doctor="d2")
+    assert book(conn, deps, slot="mine")[0] == 201
+    assert book(conn, deps, slot="parents")[0] == 201
+    assert conn.q("SELECT COUNT(*) FROM appointments WHERE patient_id = 'p-1' AND status = 'CONFIRMED'") == [(2,)]
+    assert deps.slot_table.items["mine"]["booked_count"] == 1 and deps.slot_table.items["parents"]["booked_count"] == 1
+
+
 def test_at_most_three_upcoming_appointments_with_the_same_doctor(conn, deps):
     for i in range(1, 6):
         add_slot(conn.db, f"s{i}", START + timedelta(hours=i))

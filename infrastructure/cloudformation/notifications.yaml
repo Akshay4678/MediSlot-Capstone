@@ -521,7 +521,7 @@ Resources:
     Properties:
       Name: !Sub '${ProjectName}-${EnvironmentName}-attendance'
       GroupName: !Ref JobsScheduleGroup
-      Description: No-show sweeper, every 15 minutes.
+      Description: Attendance sweeper (marks ended appointments as attended), every minute.
       ScheduleExpression: rate(1 minute)
       FlexibleTimeWindow:
         Mode: 'OFF'

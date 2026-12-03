@@ -168,6 +168,27 @@ def test_moving_to_a_slot_that_overlaps_the_patients_other_appointment_is_refuse
     assert code(lambda: move(conn, deps, "u-1", appt, "clash")) == (409, "TIME_CONFLICT")
 
 
+def test_moving_to_a_time_that_overlaps_an_appointment_with_a_different_doctor_is_allowed(world):
+    """A patient may hold appointments with two doctors at the same time (for example one for a parent)."""
+    conn, deps = world
+    appt = book(conn, deps, "u-1", "a")                                  # doctor d1
+    add_slot(conn.db, "parent", LATER, capacity=1, doctor="d2")          # doctor d2, same time as the target "b"
+    book(conn, deps, "u-1", "parent")
+    status, body = move(conn, deps, "u-1", appt, "b")                    # b (d1) overlaps parent (d2) exactly
+    assert status == 200 and body["appointment"]["slot_id"] == "b"
+    assert sorted(r[0] for r in appts(conn)) == ["b", "parent"]
+
+
+def test_moving_to_a_time_that_overlaps_another_appointment_with_the_same_doctor_is_still_refused(world):
+    conn, deps = world
+    appt = book(conn, deps, "u-1", "a")
+    book(conn, deps, "u-1", "b")                                         # d1 at LATER
+    add_slot(conn.db, "b-near", LATER + timedelta(minutes=10), capacity=1)   # d1, overlaps "b"
+    assert code(lambda: move(conn, deps, "u-1", appt, "b-near")) == (409, "TIME_CONFLICT")
+    assert appts(conn)[0][0] == "a"                                      # nothing moved, nothing leaked
+    assert seats(conn, deps, "b-near") == (0, 0, "OPEN")
+
+
 def test_a_slot_overlapping_only_the_appointment_being_moved_is_fine(world):
     conn, deps = world
     appt = book(conn, deps, "u-1", "a")

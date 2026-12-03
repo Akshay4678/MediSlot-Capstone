@@ -11,7 +11,7 @@ Booking, in order
     2 idempotency: replay the stored answer, or claim the key
     3 lock the PATIENT's row (serialises only that patient's own bookings, never other patients)
     4 validate the slot: exists, doctor active, not in the past, inside the booking window, open,
-      not already booked by this patient, no overlapping appointment, max upcoming per doctor
+      not already booked by this patient, no overlap with the same doctor (other doctors may overlap), max upcoming per doctor
     5 reserve a seat with a conditional DynamoDB write (retry with backoff on version conflict)
     6 insert the appointment, bump the RDS slot counter, commit
     7 publish AppointmentBooked, store the idempotent response, publish metrics
@@ -267,6 +267,7 @@ def _book_once(conn, deps, patient_id, slot_id, notes, key, now):
             _check_slot_and_patient(cur, deps, patient_id, slot, now)
         except ApiError as exc:
             _fail_metric(deps, exc.code)
+            log.info("BOOKING_REJECTED code=%s patient=%s doctor=%s slot=%s", exc.code, patient_id, slot["doctor_id"], slot_id)
             raise
 
     # ---- the concurrency gate: version-checked conditional write in DynamoDB ----
@@ -275,10 +276,13 @@ def _book_once(conn, deps, patient_id, slot_id, notes, key, now):
     except SlotFull as exc:
         _conflicts(deps, getattr(exc, "conflicts", 0))
         _fail_metric(deps, "SLOT_FULL")
+        log.info("BOOKING_REJECTED code=SLOT_FULL patient=%s slot=%s (DynamoDB counter is at capacity)", patient_id, slot_id)
         raise ApiError(409, "SLOT_FULL", "This slot is full.") from None
     except ContentionExceeded as exc:
         _conflicts(deps, getattr(exc, "conflicts", exc.attempts))
         _fail_metric(deps, "CONTENTION")
+        log.warning("BOOKING_CONTENTION patient=%s slot=%s attempts=%s (too many version conflicts in DynamoDB)",
+                    patient_id, slot_id, getattr(exc, "attempts", "?"))
         raise ApiError(409, "BOOKING_CONFLICT",
                        "Too many people are booking this slot right now. Please try again.") from None
     _conflicts(deps, reservation.conflicts)
@@ -305,6 +309,8 @@ def _book_once(conn, deps, patient_id, slot_id, notes, key, now):
     except Exception as exc:
         _safe(conn.rollback)
         _safe(deps.slots.release, slot_id)  # a failed booking must not keep its seat
+        log.warning("BOOKING_ROLLED_BACK patient=%s slot=%s reason=%s: the RDS write failed after the seat was reserved, "
+                    "the seat was released again", patient_id, slot_id, type(exc).__name__)
         if type(exc).__name__ == "IntegrityError":
             raise ApiError(409, "ALREADY_BOOKED", "You already have an appointment in this slot.") from None
         raise
@@ -314,6 +320,8 @@ def _book_once(conn, deps, patient_id, slot_id, notes, key, now):
     conn.rollback()
     view = result["appointment"]
     deps.metrics.put("BookingsConfirmed", 1)
+    log.info("BOOKING_CONFIRMED appointment=%s patient=%s doctor=%s slot=%s seats_booked=%s conflict_retries=%s",
+             appointment_id, patient_id, slot["doctor_id"], slot_id, reservation.booked_count, reservation.conflicts)
     deps.events.publish(events.APPOINTMENT_BOOKED, enrich({
         "appointment_id": appointment_id, "patient_id": patient_id, "doctor_id": slot["doctor_id"],
         "slot_id": slot_id, "consultation_type_id": slot["consultation_type_id"],
@@ -543,6 +551,9 @@ def slot_closed(deps, doctor_id, slot_id, cancelled, conn=None):
     seats = len(cancelled) + held
     if seats:
         _safe(deps.slots.release, slot_id, seats)
+    log.info("SLOT_CLOSED slot=%s doctor=%s appointments_cancelled=%d hold_offers_cancelled=%d seats_released=%d",
+             slot_id, doctor_id, len(cancelled), held, seats)
+    _warn_if_seats_remain(deps, slot_id)
     if cancelled:
         deps.metrics.put("CancellationsByTier", len(cancelled), {"Tier": refunds.DOCTOR_CANCELLED})
     for appt, refund in cancelled:
@@ -555,6 +566,16 @@ def slot_closed(deps, doctor_id, slot_id, cancelled, conn=None):
         deps.events.publish(events.APPOINTMENT_CANCELLED, detail)
 
 
+def _warn_if_seats_remain(deps, slot_id):
+    """After a slot is closed every seat must be free again in DynamoDB; if not, say so (a seat-count mismatch)."""
+    try:
+        booked, _version, exists = deps.slots.read(slot_id)
+    except Exception:  # noqa: BLE001 - a diagnostic must never break the cancellation
+        return
+    if exists and booked:
+        log.warning("SEAT_COUNT_MISMATCH slot=%s dynamodb_booked_count=%s expected=0 after the slot was closed", slot_id, booked)
+
+
 def cancel_slots_for_blackout(conn, deps, doctor_id, local_date, reason, now):
     """Cancel every future slot on a blackout date, remove the slot rows, and clear waitlist state.
 
@@ -564,25 +585,34 @@ def cancel_slots_for_blackout(conn, deps, doctor_id, local_date, reason, now):
     prevents the slot materialiser from recreating them.
     """
     cancelled_by_slot = []
-    with conn.cursor() as cur:
-        cur.execute(
-            "SELECT slot_id FROM materialised_slots "
-            "WHERE doctor_id = %s AND `date` = %s AND start_utc > %s "
-            "AND status IN ('OPEN', 'FULL', 'BLOCKED') "
-            "ORDER BY start_utc",
-            (doctor_id, local_date, now),
-        )
-        slot_rows = cur.fetchall()
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT slot_id FROM materialised_slots "
+                "WHERE doctor_id = %s AND `date` = %s AND start_utc > %s "
+                "AND status IN ('OPEN', 'FULL', 'BLOCKED') "
+                "ORDER BY start_utc",
+                (doctor_id, local_date, now),
+            )
+            slot_rows = cur.fetchall()
+            log.info("BLACKOUT_CANCEL_START doctor=%s date=%s slots=%d", doctor_id, local_date, len(slot_rows))
 
-        for row in slot_rows:
-            slot_id = row["slot_id"]
-            cancelled = close_slot_rows(cur, slot_id, reason, now)
-            cancelled_by_slot.append((slot_id, cancelled))
-            # The blackout row is authoritative for this date, so these future
-            # materialised rows no longer need to exist.
-            cur.execute("DELETE FROM materialised_slots WHERE slot_id = %s", (slot_id,))
+            for row in slot_rows:
+                slot_id = row["slot_id"]
+                cancelled = close_slot_rows(cur, slot_id, reason, now)
+                cancelled_by_slot.append((slot_id, cancelled))
+                log.info("BLACKOUT_SLOT_CANCELLED slot=%s appointments_cancelled=%d", slot_id, len(cancelled))
+                # The blackout row is authoritative for this date, so these future
+                # materialised rows no longer need to exist.
+                cur.execute("DELETE FROM materialised_slots WHERE slot_id = %s", (slot_id,))
 
-    conn.commit()
+        conn.commit()
+    except Exception:
+        # Nothing was committed: the blackout row, the cancellations and the deletes all go together.
+        _safe(conn.rollback)
+        log.exception("BLACKOUT_CANCEL_FAILED doctor=%s date=%s: rolled back, no slot was removed and no booking cancelled",
+                      doctor_id, local_date)
+        raise
 
     appointments_cancelled = 0
     slots_with_bookings = 0
@@ -593,6 +623,8 @@ def cancel_slots_for_blackout(conn, deps, doctor_id, local_date, reason, now):
             appointments_cancelled += len(cancelled)
         slots_removed += 1
         slot_closed(deps, doctor_id, slot_id, cancelled, conn)
+    log.info("BLACKOUT_CANCEL_DONE doctor=%s date=%s slots_removed=%d slots_with_bookings=%d appointments_cancelled=%d",
+             doctor_id, local_date, slots_removed, slots_with_bookings, appointments_cancelled)
 
     return {
         "slots_cancelled": len(cancelled_by_slot),

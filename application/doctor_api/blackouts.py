@@ -1,5 +1,6 @@
 """Blackout (leave) dates: POST/GET /doctors/me/blackouts, DELETE /doctors/me/blackouts/{id}."""
 
+import logging
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
@@ -7,6 +8,8 @@ import pymysql
 
 from application.common.api import ApiError, as_date, clean_text, new_id, parse_date, require_uuid
 from application.slot_materialiser import core as slots
+
+log = logging.getLogger()
 
 
 def _today(doctor):
@@ -62,6 +65,7 @@ def create(ctx):
     now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
     booked = _booked_appointments(ctx.conn, doctor["doctor_id"], day, now_utc)
     if booked and not choice:
+        log.info("BLACKOUT_NEEDS_CHOICE doctor=%s date=%s booked=%d", doctor["doctor_id"], day, len(booked))
         raise ApiError(
             409, "BLACKOUT_HAS_BOOKINGS",
             f"{len(booked)} appointment(s) are already booked on {day.isoformat()}. "
@@ -86,6 +90,7 @@ def create(ctx):
         from application.booking.deps import default_deps
 
         deps = getattr(ctx, "deps", None) or default_deps()
+        log.info("BLACKOUT_CREATE choice=cancel doctor=%s date=%s booked_before=%d", doctor["doctor_id"], day, len(booked))
         summary = booking.cancel_slots_for_blackout(
             ctx.conn, deps, doctor["doctor_id"], day, reason or "Cancelled by doctor for blackout",
             datetime.now(timezone.utc).replace(tzinfo=None),
@@ -100,6 +105,8 @@ def create(ctx):
         }
 
     blocked, with_bookings = slots.block_date(ctx.conn, doctor["doctor_id"], day)
+    log.info("BLACKOUT_CREATE choice=%s doctor=%s date=%s slots_blocked=%d slots_with_bookings=%d appointments_kept=%d",
+             choice or "none", doctor["doctor_id"], day, blocked, with_bookings, len(booked))
     return 201, {"blackout": {"blackout_id": blackout_id, "blackout_date": day.isoformat(), "reason": reason or ""},
                  "slots_blocked": blocked, "slots_with_bookings": with_bookings,
                  "appointments_kept": len(booked)}

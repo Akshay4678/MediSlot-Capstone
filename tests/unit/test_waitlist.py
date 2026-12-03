@@ -383,3 +383,50 @@ def test_hold_offer_has_no_terminal_status_or_purge_ttl(world):
     assert live(deps) == []
     assert conn.q("SELECT COUNT(*) FROM appointments WHERE idempotency_key = ?",
                   f"offer-{offer['offer_id']}") == [(1,)]
+
+
+# ============================================================================ blackout: cancel all slots
+def _blackout_cancel(conn, deps, slot="slot"):
+    from application.booking import service as booking
+    day, doctor = conn.q("SELECT date, doctor_id FROM materialised_slots WHERE slot_id = ?", slot)[0]
+    return booking.cancel_slots_for_blackout(conn, deps, doctor, day, "Cancelled by doctor for blackout",
+                                             deps.clock.now - timedelta(days=1))
+
+
+def test_blackout_cancel_removes_the_slot_cancels_the_booking_and_clears_waitlist_and_live_offer(world):
+    conn, deps = world
+    appt = full_slot(conn, deps)                       # u-1 holds the only seat
+    queue_up(conn, deps, ["u-2", "u-3"])
+    # u-1 cancels: u-2 now holds a live offer (a real counted seat) and u-3 is still waiting
+    service.cancel_by_patient(conn, deps, "u-1", appt)
+    assert len(live(deps)) == 1 and deps.waitlist.entries_for_slot("slot")
+    # the doctor blacks the day out and chooses "cancel all slots"
+    summary = _blackout_cancel(conn, deps)
+    assert summary["slots_removed"] == 1
+    assert conn.q("SELECT COUNT(*) FROM materialised_slots WHERE slot_id = 'slot'") == [(0,)]   # the slot is gone
+    assert live(deps) == []                                                                       # the hold offer is gone
+    assert deps.waitlist.entries_for_slot("slot") == []                                           # the whole queue is gone
+    assert deps.slot_table.items["slot"]["booked_count"] == 0                                     # no seat stays counted
+    assert conn.q("SELECT COUNT(*) FROM appointments WHERE status = 'CONFIRMED'") == [(0,)]
+
+
+def test_blackout_cancel_refunds_a_confirmed_booking_in_full_and_clears_the_waitlist(world):
+    conn, deps = world
+    full_slot(conn, deps)                              # u-1 confirmed
+    queue_up(conn, deps, ["u-2", "u-3"])               # two patients waiting, no offer yet
+    summary = _blackout_cancel(conn, deps)
+    assert summary["appointments_cancelled"] == 1 and summary["slots_with_bookings"] == 1
+    assert conn.q("SELECT status FROM appointments WHERE patient_id = 'p-1'") == [("CANCELLED_BY_DOCTOR",)]
+    assert conn.q("SELECT refund_percentage FROM refund_ledger") == [(100,)]
+    assert deps.waitlist.entries_for_slot("slot") == [] and live(deps) == []
+    assert deps.slot_table.items["slot"]["booked_count"] == 0
+    assert deps.events.of("WaitlistOfferIssued") == []                    # nobody is offered a seat of a removed slot
+    assert len(deps.events.of("AppointmentCancelled")) == 1               # the booked patient is told
+
+
+def test_blackout_cancel_on_a_day_nobody_booked_still_removes_the_slots(world):
+    conn, deps = world
+    summary = _blackout_cancel(conn, deps)
+    assert summary == {"slots_cancelled": 1, "slots_removed": 1, "slots_with_bookings": 0, "appointments_cancelled": 0}
+    assert conn.q("SELECT COUNT(*) FROM materialised_slots") == [(0,)]
+

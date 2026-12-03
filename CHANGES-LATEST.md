@@ -35,3 +35,9 @@
 * Attendance: Attended / No-show are active only while the slot is running (start to end). Unmarked = attended: shown as COMPLETED the moment the slot ends (lazy), stored by a 1-minute sweeper (jobs/attendance.py).
 * X-Ray removed (mentor's instruction): no tracing code, IAM, endpoint or stack settings remain. Ended slots on the doctor schedule show 'Slot over' / COMPLETED / NOT BOOKED instead of OPEN; the attendance hint is a hover tooltip.
 * Patients are subscribed to e-mail notifications at registration (the profile form only updates the row created then); auth Lambda gets the topic ARN and sns:Subscribe.
+
+## Blackout cancel-all, same-time booking, HoldOffers cleanup (latest)
+* Blackout: new "Cancel all slots and add blackout" button (`existing_bookings = "cancel"`): every future slot of that day is cancelled and refunded in full, its waitlist and hold offers are cleared, DynamoDB seats are released and the slot rows are removed. The cancel-all runs in one transaction and rolls back on any failure.
+* A patient can book (and reschedule to) times that overlap an appointment with a DIFFERENT doctor, for example for a parent. Overlap with the same doctor and booking the same slot twice are still refused.
+* HoldOffersTable keeps only LIVE offers; ended offers are deleted (no purge column, no TTL).
+* New log tags for every important decision: see docs/log-guide.md.

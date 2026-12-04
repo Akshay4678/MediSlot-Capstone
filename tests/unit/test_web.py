@@ -46,6 +46,7 @@ class FakeApi:
     def __init__(self):
         self.calls = []
         self.expired_tokens = set()
+        self.doctor_photo = None  # photo URL the fake API returns for doctor d9
         self.put_error = None  # (status, body) to make PUT /doctors/me fail
         self.extra_types = []  # extra consultation types returned by the types endpoint
         self.has_bookings_on_blackout = False  # POST /doctors/me/blackouts needs a keep/cancel choice
@@ -340,7 +341,8 @@ class FakeApi:
                 200,
                 {
                     "doctor": {"doctor_id": "d9", "first_name": "Asha", "last_name": "Rao", "specialisation": "Cardiology",
-                               "hospital_name": "Apollo", "city": "Hyderabad", "qualifications": "MBBS", "experience_years": 5},
+                               "hospital_name": "Apollo", "city": "Hyderabad", "qualifications": "MBBS", "experience_years": 5,
+                               "photo_url": self.doctor_photo},
                     "consultation_types": [{"type_name": "Standard Consult", "duration_minutes": 30, "fee": 500.0}],
                 },
             )
@@ -1388,3 +1390,14 @@ def test_a_slot_that_is_over_is_not_shown_as_open(client):
     assert "Slot over" in unbooked and "NOT BOOKED" in unbooked and "OPEN" not in unbooked and "seat" not in unbooked
     assert "COMPLETED" in booked and "FULL" not in booked
     assert "1 of 1 seat free" in live and "OPEN" in live
+
+
+def test_the_doctor_page_shows_the_uploaded_photo_or_the_initials(client, api):
+    login(client, "patient")
+    initials = client.get("/patient/doctor/d9").get_data(as_text=True)
+    assert 'class="avatar big"' in initials and ">AR<" in initials and "avatar-img" not in initials
+    api.doctor_photo = "https://signed.example/doctors/d9/p.jpg?sig=1"
+    with_photo = client.get("/patient/doctor/d9").get_data(as_text=True)
+    assert 'class="avatar-img big"' in with_photo and 'src="https://signed.example/doctors/d9/p.jpg?sig=1"' in with_photo
+    assert 'alt="Dr. Asha Rao"' in with_photo
+

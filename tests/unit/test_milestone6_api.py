@@ -160,7 +160,7 @@ def test_attendance_is_recorded_once_and_only_by_the_owning_doctor(world):
     assert (status, body["error"]) == (409, "NOT_CONFIRMED")
     assert attendance(deps, appt, "complete")[0] == 409
     conn.db.execute("INSERT INTO users VALUES ('u-d3','d3@x',1)")
-    conn.db.execute("INSERT INTO doctors VALUES ('d3','u-d3','h1','s1','Ivy','Nair','MD',3,'Asia/Kolkata',1)")
+    conn.db.execute("INSERT INTO doctors (doctor_id, user_id, hospital_id, specialisation_id, first_name, last_name, qualifications, experience_years, timezone, is_active) VALUES ('d3','u-d3','h1','s1','Ivy','Nair','MD',3,'Asia/Kolkata',1)")
     conn.db.commit()
     assert attendance(deps, appt, "no-show", user="u-d3")[0] == 404
 

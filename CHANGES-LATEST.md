@@ -41,3 +41,11 @@
 * A patient can book (and reschedule to) times that overlap an appointment with a DIFFERENT doctor, for example for a parent. Overlap with the same doctor and booking the same slot twice are still refused.
 * HoldOffersTable keeps only LIVE offers; ended offers are deleted (no purge column, no TTL).
 * New log tags for every important decision: see docs/log-guide.md.
+
+## Doctor photo for patients and small UI polish
+* Patients now see the doctor's uploaded photo (initials when there is none) on the doctor cards and the doctor page. The API sends a
+  short-lived pre-signed URL, never the S3 key; a photo problem never breaks search (log tag `DOCTOR_PHOTO_UNAVAILABLE`).
+* patient.yaml has a new parameter `PhotoBucketName` and read-only `s3:GetObject` on `doctors/*`; deploy.yml passes it.
+* style.css: sticky gradient header, softer buttons and focus rings, card hover, nicer profile header. No layout changes.
+* docs/runbook.md: "Fresh start" steps.
+

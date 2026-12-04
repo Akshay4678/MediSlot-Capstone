@@ -1,0 +1,9 @@
+{# A doctor's round picture: the uploaded photo when there is one, otherwise the initials.
+       {% from "_avatar.html" import avatar %}   {{ avatar(doctor) }}   {{ avatar(doctor, big=True) }} #}
+{% macro avatar(d, big=False) %}
+{% if d.photo_url %}
+<img class="avatar-img{{ ' big' if big else '' }}" src="{{ d.photo_url }}" alt="Dr. {{ d.first_name }} {{ d.last_name }}" loading="lazy" width="{{ 96 if big else 64 }}" height="{{ 96 if big else 64 }}">
+{% else %}
+<div class="avatar{{ ' big' if big else '' }}" aria-hidden="true">{{ d.first_name[:1] }}{{ d.last_name[:1] }}</div>
+{% endif %}
+{% endmacro %}

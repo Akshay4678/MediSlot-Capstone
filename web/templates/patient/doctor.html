@@ -1,8 +1,9 @@
 {% extends "base.html" %}
+{% from "_avatar.html" import avatar %}
 {% block title %}Dr. {{ doctor.first_name }} {{ doctor.last_name }} - MediSlot{% endblock %}
 {% block content %}
-<section class="profile-head">
-  <div class="avatar big" aria-hidden="true">{{ doctor.first_name[:1] }}{{ doctor.last_name[:1] }}</div>
+<section class="profile-head card">
+  {{ avatar(doctor, big=True) }}
   <div>
     <h1>Dr. {{ doctor.first_name }} {{ doctor.last_name }}</h1>
     <p><strong>{{ doctor.specialisation }}</strong> &middot; {{ doctor.hospital_name }}, {{ doctor.city }}</p>

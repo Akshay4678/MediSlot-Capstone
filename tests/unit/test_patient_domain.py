@@ -19,7 +19,8 @@ CREATE TABLE patients (patient_id TEXT PRIMARY KEY, user_id TEXT UNIQUE, first_n
 CREATE TABLE hospitals (hospital_id TEXT PRIMARY KEY, hospital_name TEXT, city TEXT, is_active INT DEFAULT 1);
 CREATE TABLE specialisations (specialisation_id TEXT PRIMARY KEY, specialisation_name TEXT);
 CREATE TABLE doctors (doctor_id TEXT PRIMARY KEY, user_id TEXT, hospital_id TEXT, specialisation_id TEXT,
-  first_name TEXT, last_name TEXT, qualifications TEXT, experience_years INT, timezone TEXT, is_active INT DEFAULT 1);
+  first_name TEXT, last_name TEXT, qualifications TEXT, experience_years INT, timezone TEXT, is_active INT DEFAULT 1,
+  photo_url TEXT);
 CREATE TABLE consultation_types (consultation_type_id TEXT PRIMARY KEY, type_name TEXT, duration_minutes INT);
 CREATE TABLE doctor_consultation_types (doctor_id TEXT, consultation_type_id TEXT, fee REAL);
 CREATE TABLE materialised_slots (slot_id TEXT PRIMARY KEY, doctor_id TEXT, consultation_type_id TEXT, "date" TEXT,
@@ -41,7 +42,8 @@ def conn():
                    [("p-a", "u-a", "Alice", "Aaa", "+91 98765 43210"), ("p-b", "u-b", "Bob", "Bbb", "+91 90000 00000")])
     db.executemany("INSERT INTO hospitals VALUES (?,?,?,1)", [("h1", "Apollo Hospital", "Hyderabad"), ("h2", "City Care", "Chennai")])
     db.executemany("INSERT INTO specialisations VALUES (?,?)", [("s1", "Cardiology"), ("s2", "Dermatology")])
-    db.executemany("INSERT INTO doctors VALUES (?,?,?,?,?,?,?,?,?,1)", [
+    db.executemany("INSERT INTO doctors (doctor_id, user_id, hospital_id, specialisation_id, first_name, last_name, "
+                   "qualifications, experience_years, timezone, is_active) VALUES (?,?,?,?,?,?,?,?,?,1)", [
         ("d1", "u-d1", "h1", "s1", "Asha", "Rao", "MBBS", 5, "Asia/Kolkata"),
         ("d2", "u-d2", "h2", "s2", "Ravi", "Kumar", "MD", 9, "Asia/Kolkata"),
         ("d3", "u-d3", "h1", "s2", "Asha", "Menon", "MBBS", 2, "Asia/Kolkata")])
@@ -249,3 +251,26 @@ def test_profile_shows_the_registered_email_and_it_cannot_be_changed(conn):
     shown = profile.get(conn, "u-a")[1]["patient"]
     assert "email" in shown
     assert err(lambda: profile.update(conn, "u-a", {"first_name": "X", "email": "other@example.com"})).code == "UNKNOWN_FIELD"
+
+
+# ----------------------------------------------------------------------------- doctor photo for patients
+def test_patients_get_a_presigned_photo_url_never_the_s3_key(conn, monkeypatch):
+    conn.db.execute("UPDATE doctors SET photo_url = 'doctors/d1/pic.jpg' WHERE doctor_id = 'd1'")
+    monkeypatch.setattr(discovery.photo, "view_url", lambda key: f"https://signed.example/{key}?sig=1" if key else None)
+    items = {d["doctor_id"]: d for d in discovery.search(conn, {})[1]["items"]}
+    assert items["d1"]["photo_url"] == "https://signed.example/doctors/d1/pic.jpg?sig=1"
+    assert items["d2"]["photo_url"] is None                                      # no photo uploaded
+    profile_body = discovery.doctor_profile(conn, "d1")[1]["doctor"]
+    assert profile_body["photo_url"].startswith("https://signed.example/")
+    assert "photo_key" not in profile_body and "doctors/d1/pic.jpg" not in str(items["d2"])
+
+
+def test_a_photo_problem_never_breaks_search_or_the_doctor_page(conn, monkeypatch):
+    conn.db.execute("UPDATE doctors SET photo_url = 'doctors/d1/pic.jpg' WHERE doctor_id = 'd1'")
+
+    def boom(key):
+        raise RuntimeError("PHOTO_BUCKET is not configured")
+    monkeypatch.setattr(discovery.photo, "view_url", boom)
+    assert all(d["photo_url"] is None for d in discovery.search(conn, {})[1]["items"])
+    assert discovery.doctor_profile(conn, "d1")[1]["doctor"]["photo_url"] is None
+

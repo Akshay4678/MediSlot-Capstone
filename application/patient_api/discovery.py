@@ -10,13 +10,32 @@ Search index choices (see docs/milestone-4.md for the full justification):
 A prefix pattern ('abc%') can use a B-tree index; a leading wildcard ('%abc%') cannot.
 """
 
+import logging
 from datetime import datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 from application.common import rules, slot_query
 from application.common.api import ApiError, money, parse_date
+from application.doctor_api import photo
 
 MAX_LIMIT = 50
+
+log = logging.getLogger()
+
+
+def _show_photo(doctor):
+    """Replace the stored S3 key of a doctor row by a short-lived pre-signed GET URL (None when there is no photo).
+
+    The key itself is never sent to patients. A photo problem (bucket not configured, signing error) must never
+    break search or the doctor page: the page then simply shows the initials instead of the picture.
+    """
+    key = doctor.pop("photo_url", None)
+    try:
+        doctor["photo_url"] = photo.view_url(key)
+    except Exception:  # noqa: BLE001
+        log.warning("DOCTOR_PHOTO_UNAVAILABLE doctor=%s (showing initials instead)", doctor.get("doctor_id"))
+        doctor["photo_url"] = None
+    return doctor
 
 
 def _like_escape(term):
@@ -84,11 +103,11 @@ def search(conn, q):
         total_row = cur.fetchone()
         total = int(total_row["n"] if isinstance(total_row, dict) else total_row[0])
         cur.execute(
-            "SELECT d.doctor_id, d.first_name, d.last_name, d.qualifications, d.experience_years, d.timezone, "
+            "SELECT d.doctor_id, d.first_name, d.last_name, d.qualifications, d.experience_years, d.timezone, d.photo_url, "
             "h.hospital_id, h.hospital_name, h.city, s.specialisation_id, s.specialisation_name AS specialisation "
             + joins + " ORDER BY d.last_name, d.first_name, d.doctor_id LIMIT %s OFFSET %s",
             tuple(values + [limit, offset]))
-        rows = cur.fetchall()
+        rows = [_show_photo(r) for r in cur.fetchall()]
         _attach_consultation_types(cur, rows)
     return 200, {"items": rows, "count": len(rows), "total": total, "limit": limit, "offset": offset,
                  "has_more": offset + len(rows) < total}
@@ -117,7 +136,7 @@ def doctor_profile(conn, doctor_id):
         raise ApiError(400, "MISSING_PARAMETERS", "doctor_id is required.")
     with conn.cursor() as cur:
         cur.execute(
-            "SELECT d.doctor_id, d.first_name, d.last_name, d.qualifications, d.experience_years, d.timezone, "
+            "SELECT d.doctor_id, d.first_name, d.last_name, d.qualifications, d.experience_years, d.timezone, d.photo_url, "
             "h.hospital_id, h.hospital_name, h.city, s.specialisation_id, s.specialisation_name AS specialisation "
             "FROM doctors d JOIN hospitals h ON h.hospital_id = d.hospital_id "
             "JOIN specialisations s ON s.specialisation_id = d.specialisation_id "
@@ -126,6 +145,7 @@ def doctor_profile(conn, doctor_id):
         doctor = cur.fetchone()
         if not doctor:
             raise ApiError(404, "DOCTOR_NOT_FOUND", "Doctor was not found.")
+        _show_photo(doctor)
         cur.execute(
             "SELECT ct.consultation_type_id, ct.type_name, ct.duration_minutes, dct.fee "
             "FROM doctor_consultation_types dct JOIN consultation_types ct "

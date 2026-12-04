@@ -48,6 +48,9 @@ Parameters:
   RescheduleStateMachineArn:
     Type: String
     Description: Step Functions EXPRESS state machine of the reschedule saga (workflow.yaml).
+  PhotoBucketName:
+    Type: String
+    Description: Private S3 bucket of the doctor profile photos (storage.yaml). Patients see them through short-lived pre-signed URLs.
 
 Resources:
   PatientApiRole:
@@ -92,6 +95,10 @@ Resources:
                   - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${WaitlistTableName}/index/*'
                   - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${HoldOffersTableName}'
                   - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${HoldOffersTableName}/index/*'
+              - Sid: ReadDoctorPhotos
+                Effect: Allow
+                Action: s3:GetObject
+                Resource: !Sub 'arn:${AWS::Partition}:s3:::${PhotoBucketName}/doctors/*'
               - Sid: StartRescheduleSaga
                 Effect: Allow
                 Action: states:StartSyncExecution
@@ -146,6 +153,7 @@ Resources:
           PATIENT_TOPIC_ARN: !Ref PatientTopicArn
           DOCTOR_TOPIC_ARN: !Ref DoctorTopicArn
           RESCHEDULE_STATE_MACHINE_ARN: !Ref RescheduleStateMachineArn
+          PHOTO_BUCKET: !Ref PhotoBucketName
       VpcConfig:
         SubnetIds: !Ref LambdaSubnetIds
         SecurityGroupIds:

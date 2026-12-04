@@ -31,3 +31,24 @@ Open CloudWatch -> Dashboards -> `medislot-operations`. Both DLQ tiles must read
 Push to the deploy branch (or run the workflow manually). The pipeline recreates every stack in order, restores the newest
 RDS snapshot automatically if the data stack is new, re-runs the smoke test, and prints the web URL.
 Verify: dashboard exists, alarms are `OK`/`INSUFFICIENT_DATA`, `scripts/smoke_test.py` passes.
+
+## Fresh start (remove every test account and all booking data)
+Every store must be emptied TOGETHER. Accounts, appointments and seat counts live in different places, and if only some are
+cleared the numbers disagree (for example RDS shows old bookings while the DynamoDB seat counters are 0).
+
+| Where | What it holds |
+|---|---|
+| RDS (`data` stack) | users (they sign in with `password_hash`, there is no Cognito), patients, doctors, slots, appointments, refunds |
+| `booking` stack, 5 tables | seat counters, idempotency keys, waitlist, hold offers, notification dispatch log |
+| token tables | refresh tokens and the active-token list |
+| photo bucket | doctor profile photos |
+| SNS topics (`notifications` stack) | one e-mail subscription per person |
+
+Steps:
+1. Optional: `scripts/backup_db.sh dev` if you may want the old data back.
+2. Set the repository variable `MEDISLOT_RESTORE_SNAPSHOT` to `none`. Without it the pipeline restores the NEWEST snapshot
+   when the data stack is created again and every old account comes back.
+3. Empty the photo bucket and the artifacts bucket, then delete the stacks in the teardown order above (and the token-table stack).
+4. Run the pipeline. `schema.sql` creates empty tables and seeds only the hospitals, specialisations and the demo doctors.
+5. Set `MEDISLOT_RESTORE_SNAPSHOT` back to empty so a later disaster-recovery rebuild restores data again.
+

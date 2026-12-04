@@ -56,7 +56,7 @@ def test_a_doctor_cannot_cancel_or_mark_another_doctors_slot(world):  # noqa: F8
     conn, deps = world
     appt = book("u-1")
     conn.db.execute("INSERT INTO users VALUES ('u-d3','d3@x',1)")
-    conn.db.execute("INSERT INTO doctors VALUES ('d3','u-d3','h1','s1','Ivy','Nair','MD',3,'Asia/Kolkata',1)")
+    conn.db.execute("INSERT INTO doctors (doctor_id, user_id, hospital_id, specialisation_id, first_name, last_name, qualifications, experience_years, timezone, is_active) VALUES ('d3','u-d3','h1','s1','Ivy','Nair','MD',3,'Asia/Kolkata',1)")
     conn.db.commit()
     status, _ = call(doctor_handler, "POST", "/doctors/me/slots/cancel", user="u-d3", role="doctor", body={"slot_id": SLOT})
     assert status == 404

@@ -19,7 +19,7 @@ CREATE TABLE patients (patient_id TEXT PRIMARY KEY, user_id TEXT UNIQUE, first_n
 CREATE TABLE hospitals (hospital_id TEXT PRIMARY KEY, hospital_name TEXT, city TEXT, is_active INT DEFAULT 1);
 CREATE TABLE specialisations (specialisation_id TEXT PRIMARY KEY, specialisation_name TEXT);
 CREATE TABLE doctors (doctor_id TEXT PRIMARY KEY, user_id TEXT, hospital_id TEXT, specialisation_id TEXT,
-  first_name TEXT, last_name TEXT, qualifications TEXT, experience_years INT, timezone TEXT, is_active INT DEFAULT 1);
+  first_name TEXT, last_name TEXT, qualifications TEXT, experience_years INT, timezone TEXT, is_active INT DEFAULT 1, photo_url TEXT);
 CREATE TABLE consultation_types (consultation_type_id TEXT PRIMARY KEY, type_name TEXT, duration_minutes INT);
 CREATE TABLE doctor_consultation_types (doctor_id TEXT, consultation_type_id TEXT, fee REAL);
 CREATE TABLE availability_patterns (availability_id TEXT PRIMARY KEY, doctor_id TEXT, consultation_type_id TEXT,
@@ -52,7 +52,7 @@ def seed(db, patients=3):
                    [(f"p-{i}", f"u-{i}", f"Pat{i}", "Test", "+91 90000 00000") for i in range(1, patients + 1)])
     db.executemany("INSERT INTO hospitals VALUES (?,?,?,1)", [("h1", "Apollo Hospital", "Hyderabad")])
     db.executemany("INSERT INTO specialisations VALUES (?,?)", [("s1", "Cardiology")])
-    db.executemany("INSERT INTO doctors VALUES (?,?,?,?,?,?,?,?,?,1)", [
+    db.executemany("INSERT INTO doctors (doctor_id, user_id, hospital_id, specialisation_id, first_name, last_name, qualifications, experience_years, timezone, is_active) VALUES (?,?,?,?,?,?,?,?,?,1)", [
         ("d1", "u-d1", "h1", "s1", "Asha", "Rao", "MBBS", 5, "Asia/Kolkata"),
         ("d2", "u-d2", "h1", "s1", "Ravi", "Kumar", "MD", 9, "Asia/Kolkata")])
     db.executemany("INSERT INTO consultation_types VALUES (?,?,?)",

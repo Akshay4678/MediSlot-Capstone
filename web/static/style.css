@@ -324,3 +324,37 @@ form.attendance{display:inline-flex;gap:.3rem;margin:.2rem 0}form.attendance but
   opacity:0;pointer-events:none;transition:opacity .12s;z-index:20}
 .tip:hover::after,.tip:focus-within::after{opacity:1}
 .slot-over{opacity:.75}
+
+
+/* ---- Small visual polish (no layout changes) ---- */
+body{font-size:16px;-webkit-font-smoothing:antialiased}
+h1{font-size:1.7rem;letter-spacing:-.01em}
+header.top{background:linear-gradient(90deg,var(--brand-dark),var(--brand));box-shadow:0 2px 10px rgba(15,23,42,.18);position:sticky;top:0;z-index:20}
+header.top .nav a{padding:.3rem .65rem;border-radius:999px;transition:background .15s}
+header.top .nav a:hover{background:rgba(255,255,255,.16);text-decoration:none}
+.brand{letter-spacing:.01em}
+button,.btn{transition:background .15s,transform .1s,box-shadow .15s;box-shadow:0 1px 2px rgba(15,23,42,.12)}
+button:hover,.btn:hover{transform:translateY(-1px);box-shadow:0 4px 10px rgba(15,118,110,.25)}
+button:active,.btn:active{transform:none}
+button.secondary:hover,.btn.secondary:hover{background:#cbd5e1;box-shadow:none}
+button:focus-visible,.btn:focus-visible,a:focus-visible{outline:3px solid rgba(15,118,110,.35);outline-offset:2px}
+input:focus,select:focus,textarea:focus{outline:none;border-color:var(--brand);box-shadow:0 0 0 3px rgba(15,118,110,.18)}
+input,select,textarea{transition:border-color .15s,box-shadow .15s}
+.card{transition:box-shadow .2s}
+.flash{border-left-width:5px;box-shadow:0 1px 2px rgba(15,23,42,.05)}
+tbody tr:hover{background:#f8fafb}
+.doctor-card{transition:transform .15s,box-shadow .2s,border-color .15s}
+.doctor-card:hover{transform:translateY(-2px);box-shadow:0 8px 22px rgba(15,23,42,.1)}
+.doctor-card h3 a{text-decoration:none;color:var(--text)}.doctor-card h3 a:hover{color:var(--brand)}
+.avatar{width:64px;height:64px;font-size:1.15rem;box-shadow:0 2px 6px rgba(15,118,110,.25)}
+.avatar.big{width:96px;height:96px;font-size:1.9rem}
+.avatar-img{width:64px;height:64px;border-radius:50%;object-fit:cover;border:2px solid #fff;box-shadow:0 2px 8px rgba(15,23,42,.2);background:#e5e7eb;flex:none}
+.avatar-img.big{width:96px;height:96px}
+.profile-head.card{padding:1.2rem 1.4rem;background:linear-gradient(135deg,#f0fdfa,#fff 60%)}
+.slot-tile{transition:box-shadow .2s,border-color .15s,transform .15s}
+.slot-tile:hover{transform:translateY(-1px)}
+.slot-time{font-size:1.02rem}
+.tag,.chip{font-weight:600}
+.empty{background:repeating-linear-gradient(135deg,#fff,#fff 10px,#fafcfc 10px,#fafcfc 20px)}
+@media (max-width:640px){.avatar,.avatar-img{width:52px;height:52px}.avatar.big,.avatar-img.big{width:72px;height:72px}h1{font-size:1.45rem}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}

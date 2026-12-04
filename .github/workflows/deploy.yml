@@ -857,6 +857,7 @@ jobs:
               "DatabaseSecretArn=${DB_SECRET_ARN}" \
               "DatabaseHost=${DB_HOST}" \
               "DatabaseName=${DB_NAME}" \
+              "PhotoBucketName=${PHOTO_BUCKET}" \
             --no-fail-on-empty-changeset \
             --region "${AWS_REGION}"
 

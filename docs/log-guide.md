@@ -28,6 +28,11 @@ Reading a reschedule that stopped halfway: find the appointment id, look at the 
 and Step Functions is (or was) running the compensation.
 | `AVAILABILITY_REJECTED` | info | a doctor's weekly availability failed validation (for example overlapping times) | `code=` and `message=` say exactly which rule |
 | `AVAILABILITY_SAVED` / `AVAILABILITY_SLOTS_REBUILT` | info | availability was saved and the unbooked slots rebuilt | if you see SAVED but no REBUILT, the failure is inside the slot rebuild |
+| `NOTIFY_RECEIVED` | info | the consumer picked an event up from the notification queue | `notices=0` means that event type sends no e-mail |
+| `NOTIFY_PUBLISHED` | info | SNS accepted the e-mail (it has a `sns_message_id`) | from here on only SNS delivery or the subscription filter can stop it |
+| `NOTIFY_DUPLICATE` / `NOTIFY_BUSY` | info / warning | the same notice was already sent / is being sent | normal on retries |
+| `NOTIFY_NO_RECIPIENT_ID` | warning | the event carried no patient_id/doctor_id, so no subscription can match it | the e-mail is silently dropped by SNS |
+| `SUBSCRIBE_REQUESTED` / `SUBSCRIBE_FAILED` | info / error | a person's e-mail was subscribed to the topic | after "failed", look for "already exists with different attributes" |
 | `unhandled_error` | error | any unexpected exception in a Lambda (the HTTP answer is a plain 500) | the stack trace follows in the same log entry |
 
 To find a 500: open CloudWatch Logs for the doctor Lambda, run `fields @timestamp, @message | filter @message like /unhandled_error/ | sort @timestamp desc | limit 20`.

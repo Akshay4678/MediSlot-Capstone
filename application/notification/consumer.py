@@ -160,8 +160,11 @@ class Dispatcher:
         """Returns "sent" or "duplicate". Raises when the message must be retried."""
         state = self.dispatch_log.claim(notice.dispatch_id, event=notice.event, recipient=notice.recipient)
         if state == dl.DUPLICATE:
+            log.info("NOTIFY_DUPLICATE dispatch=%s event=%s recipient=%s (already sent earlier, not sending again)",
+                     notice.dispatch_id, notice.event, notice.recipient)
             return "duplicate"
         if state == dl.BUSY:
+            log.warning("NOTIFY_BUSY dispatch=%s (another worker is sending it, will retry)", notice.dispatch_id)
             raise RuntimeError(f"{notice.dispatch_id} is being sent by another worker")
         attributes = {"event": {"DataType": "String", "StringValue": notice.event},
                       "recipient": {"DataType": "String", "StringValue": notice.recipient},
@@ -170,15 +173,23 @@ class Dispatcher:
         recipient_id = detail.get("patient_id" if notice.recipient == PATIENT else "doctor_id")
         if recipient_id:
             attributes["recipient_id"] = {"DataType": "String", "StringValue": str(recipient_id)}
-        self.sns.publish(TopicArn=self.topics[notice.recipient], Subject=notice.subject[:100],
-                         Message=notice.text, MessageAttributes=attributes)
+        else:
+            log.warning("NOTIFY_NO_RECIPIENT_ID dispatch=%s event=%s recipient=%s: the event has no patient_id/doctor_id, so every "
+                        "e-mail subscription filter will drop this message", notice.dispatch_id, notice.event, notice.recipient)
+        response = self.sns.publish(TopicArn=self.topics[notice.recipient], Subject=notice.subject[:100],
+                                    Message=notice.text, MessageAttributes=attributes)
         self.dispatch_log.mark_sent(notice.dispatch_id)
+        log.info("NOTIFY_PUBLISHED dispatch=%s event=%s recipient=%s recipient_id=%s sns_message_id=%s "
+                 "(SNS accepted it; if no e-mail arrives check the subscription's filter policy equals recipient_id)",
+                 notice.dispatch_id, notice.event, notice.recipient, recipient_id, (response or {}).get("MessageId"))
         self.metrics.put("NotificationsDispatched", 1, {"Event": notice.event, "Recipient": notice.recipient})
         return "sent"
 
     def handle_envelope(self, envelope):
         detail = envelope.get("detail") or {}
-        results = [self.deliver(n, detail) for n in plan(envelope.get("detail-type"), detail)]
+        notices = plan(envelope.get("detail-type"), detail)
+        log.info("NOTIFY_RECEIVED event=%s appointment=%s notices=%d", envelope.get("detail-type"), detail.get("appointment_id"), len(notices))
+        results = [self.deliver(n, detail) for n in notices]
         return results
 
 

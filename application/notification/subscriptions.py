@@ -43,10 +43,20 @@ def ensure_subscribed(role, entity_id, email, client=None):
         return False
     try:
         _request(role, entity_id, email, client)
+        log.info("SUBSCRIBE_REQUESTED role=%s id=%s email=%s (the person must click the SNS confirmation e-mail once; "
+                 "the filter policy is recipient_id=%s)", role, entity_id, _mask(email), entity_id)
         return True
     except Exception:  # noqa: BLE001 - never fail a profile save because of e-mail delivery
-        log.exception("could not subscribe %s %s to notifications", role, entity_id)
+        log.exception("SUBSCRIBE_FAILED role=%s id=%s email=%s (if the message says the subscription already exists with "
+                      "different attributes, an OLD subscription of this e-mail still filters on an old id: delete it in the "
+                      "SNS console and subscribe again)", role, entity_id, _mask(email))
         return False
+
+
+def _mask(email):
+    """a***@example.com - enough to recognise the address in a log without printing it in full."""
+    name, _, domain = (email or "").partition("@")
+    return f"{name[:1]}***@{domain}"
 
 
 def user_email(cur, user_id):

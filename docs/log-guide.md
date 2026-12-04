@@ -26,3 +26,9 @@ Insights, search the Lambda's log group for the tag, for example: `fields @times
 Reading a reschedule that stopped halfway: find the appointment id, look at the last `RESCHEDULE_*` tag, then check for
 `RESCHEDULE_COMPENSATED`. A `MOVED` line with no `ORIGINAL_RELEASED` and no `COMPENSATED` line means the step crashed
 and Step Functions is (or was) running the compensation.
+| `AVAILABILITY_REJECTED` | info | a doctor's weekly availability failed validation (for example overlapping times) | `code=` and `message=` say exactly which rule |
+| `AVAILABILITY_SAVED` / `AVAILABILITY_SLOTS_REBUILT` | info | availability was saved and the unbooked slots rebuilt | if you see SAVED but no REBUILT, the failure is inside the slot rebuild |
+| `unhandled_error` | error | any unexpected exception in a Lambda (the HTTP answer is a plain 500) | the stack trace follows in the same log entry |
+
+To find a 500: open CloudWatch Logs for the doctor Lambda, run `fields @timestamp, @message | filter @message like /unhandled_error/ | sort @timestamp desc | limit 20`.
+

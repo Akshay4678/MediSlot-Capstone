@@ -7,9 +7,13 @@ times are regenerated; booked slots are kept exactly as they are and a new slot 
 and reported (`skipped_overlapping`). A change of availability never cancels an appointment.
 """
 
+import logging
+
 from application.common import rules
 from application.common.api import ApiError, fmt_time, new_id, parse_hhmm, require_uuid
 from application.doctor_api import reconcile
+
+log = logging.getLogger()
 
 MAX_PATTERNS = 50
 
@@ -288,11 +292,15 @@ def put(ctx):
             for r in cur.fetchall()
         }
 
-        patterns = validate(
-            ctx.body["patterns"],
-            types_by_id,
-            existing_ids,
-        )
+        try:
+            patterns = validate(
+                ctx.body["patterns"],
+                types_by_id,
+                existing_ids,
+            )
+        except ApiError as exc:
+            log.info("AVAILABILITY_REJECTED code=%s doctor=%s message=%s", exc.code, doctor_id, exc.message)
+            raise
 
         keep = [
             p["availability_id"]
@@ -357,7 +365,10 @@ def put(ctx):
                 )
 
     # Unbooked future slots are rebuilt around the booked ones, which are never touched.
+    log.info("AVAILABILITY_SAVED doctor=%s patterns=%d (rebuilding the unbooked slots)", doctor_id, len(patterns))
     summary = reconcile.rebuild(ctx.conn, doctor_id, doctor["timezone"])
+    log.info("AVAILABILITY_SLOTS_REBUILT doctor=%s created=%s removed_unbooked=%s kept_booked=%s skipped_overlapping=%d",
+             doctor_id, summary["inserted"], summary["removed_unbooked"], summary["kept_booked"], len(summary["skipped_overlapping"]))
 
     with ctx.conn.cursor() as cur:
         saved = _fetch(cur, doctor_id)

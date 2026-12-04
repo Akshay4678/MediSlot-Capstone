@@ -249,6 +249,8 @@ class FakeApi:
             )
 
         if path == "/doctors/me/availability" and method == "PUT":
+            if getattr(self, "availability_error", None):
+                return FakeResponse(400, self.availability_error)
             return FakeResponse(
                 200,
                 {
@@ -1400,4 +1402,19 @@ def test_the_doctor_page_shows_the_uploaded_photo_or_the_initials(client, api):
     with_photo = client.get("/patient/doctor/d9").get_data(as_text=True)
     assert 'class="avatar-img big"' in with_photo and 'src="https://signed.example/doctors/d9/p.jpg?sig=1"' in with_photo
     assert 'alt="Dr. Asha Rao"' in with_photo
+
+
+def test_overlapping_availability_shows_the_message_not_an_internal_error(client, api):
+    login(client, "doctor")
+    api.availability_error = {"error": "OVERLAPPING_PATTERNS",
+                              "message": "Monday: 09:30-11:30 overlaps 10:30-14:40."}
+    response = client.post("/doctor/availability", data={
+        "csrf_token": csrf(client),
+        "row_count": "2",
+        "p0_type": "t-1", "p0_day": "1", "p0_start": "09:30", "p0_end": "11:30", "p0_capacity": "1",
+        "p1_type": "t-2", "p1_day": "1", "p1_start": "10:30", "p1_end": "14:40", "p1_capacity": "1",
+    })
+    html = response.get_data(as_text=True)
+    assert response.status_code == 200
+    assert "Monday: 09:30-11:30 overlaps 10:30-14:40." in html
 

@@ -42,7 +42,7 @@ Availability - MediSlot
   {% set saved_rows = [] %}
 
   {% for r in rows %}
-    {% if r.availability_id %}
+    {% if r.availability_id or (r.start_time and r.end_time) %}
       {% set _ = saved_rows.append(r) %}
     {% endif %}
   {% endfor %}
@@ -105,7 +105,7 @@ Availability - MediSlot
             <input
               type="hidden"
               name="p{{ i }}_id"
-              value="{{ r.availability_id }}">
+              value="{{ r.availability_id or '' }}">
 
 
             <input
@@ -208,7 +208,7 @@ Availability - MediSlot
               min="{{ camp_cap.min }}"
               max="{{ camp_cap.max }}"
               step="1"
-              value="{{ r.capacity if r.capacity and r.capacity > 1 else camp_cap.default }}"
+              value="{{ (r.capacity|int) if r.capacity and (r.capacity|int) > 1 else camp_cap.default }}"
               class="capacity-input"
               data-capacity
               aria-label="Seats per slot"

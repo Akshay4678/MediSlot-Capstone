@@ -49,3 +49,7 @@
 * style.css: sticky gradient header, softer buttons and focus rings, card hover, nicer profile header. No layout changes.
 * docs/runbook.md: "Fresh start" steps.
 
+
+## Fix: 500 on the availability page when a save is refused
+* After a refused save (for example OVERLAPPING_PATTERNS) the page is shown again from the submitted form, where the seats value is text.
+  The template compared that text with a number (`"1" > 1`) and crashed. The template now converts it, and keeps the rows the doctor typed.

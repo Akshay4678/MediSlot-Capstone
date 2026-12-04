@@ -1404,6 +1404,26 @@ def test_the_doctor_page_shows_the_uploaded_photo_or_the_initials(client, api):
     assert 'alt="Dr. Asha Rao"' in with_photo
 
 
+def test_a_refused_save_of_existing_rows_shows_the_message_and_keeps_what_was_typed(client, api):
+    """Regression: with an already saved row on the page, a refused save (for example overlapping times) crashed with a 500.
+
+    The rows re-shown after the refusal come from the submitted form, where the seats value is TEXT ("1"), not a number.
+    """
+    login(client, "doctor")
+    api.availability_error = {"error": "OVERLAPPING_PATTERNS", "message": "Monday: 09:30-11:30 overlaps 10:30-14:40."}
+    response = client.post("/doctor/availability", data={
+        "csrf_token": csrf(client),
+        "row_count": "2",
+        "p0_id": "a1", "p0_type": "t1", "p0_day": "1", "p0_start": "09:30", "p0_end": "11:30", "p0_capacity": "1",
+        "p1_id": "", "p1_type": "t1", "p1_day": "1", "p1_start": "10:30", "p1_end": "14:40", "p1_capacity": "1",
+    })
+    html = response.get_data(as_text=True)
+    assert response.status_code == 200
+    assert "Monday: 09:30-11:30 overlaps 10:30-14:40." in html
+    assert 'value="09:30"' in html and 'value="10:30"' in html          # both rows are still on the page
+    assert 'value="None"' not in html                                   # the new row has no id, it is not the text "None"
+
+
 def test_overlapping_availability_shows_the_message_not_an_internal_error(client, api):
     login(client, "doctor")
     api.availability_error = {"error": "OVERLAPPING_PATTERNS",

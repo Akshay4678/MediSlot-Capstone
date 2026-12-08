@@ -76,16 +76,26 @@ def main():
     expect("tampered token (401)", call("GET", "/auth/test-token", first["access_token"] + "x"), 401)
     expect("no token (401)", call("GET", "/auth/test-token"), 401)
 
+    # A second device (the phone) signs in: the first device (the website) must stay signed in.
     second = expect("second login", call("POST", "/auth/patients/login", body={"email": p_email, "password": password}), 200)
-    expect("old access token replaced (401)", call("GET", "/auth/test-token", first["access_token"]), 401)
-    expect("new access token accepted", call("GET", "/auth/test-token", second["access_token"]), 200)
+    expect("first device still accepted after a second login", call("GET", "/auth/test-token", first["access_token"]), 200)
+    expect("second device accepted", call("GET", "/auth/test-token", second["access_token"]), 200)
 
+    # Refreshing one device replaces only that device's access token.
     rotated = expect("refresh", call("POST", "/auth/refresh", body={"refresh_token": second["refresh_token"]}), 200)
-    expect("access token replaced by refresh (401)", call("GET", "/auth/test-token", second["access_token"]), 401)
+    expect("this device's old access token replaced by refresh (401)", call("GET", "/auth/test-token", second["access_token"]), 401)
+    expect("refreshed access token accepted", call("GET", "/auth/test-token", rotated["access_token"]), 200)
+    expect("other device untouched by the refresh", call("GET", "/auth/test-token", first["access_token"]), 200)
     expect("rotated refresh token cannot be replayed", call("POST", "/auth/refresh", body={"refresh_token": second["refresh_token"]}), 401)
-    expect("logout", call("POST", "/auth/logout", rotated["access_token"], {"refresh_token": rotated["refresh_token"]}), 200)
+
+    # Logout signs out THIS device only; "all_devices" signs out everywhere.
+    expect("logout this device", call("POST", "/auth/logout", rotated["access_token"], {"refresh_token": rotated["refresh_token"]}), 200)
     expect("access token after logout (401)", call("GET", "/auth/test-token", rotated["access_token"]), 401)
     expect("refresh token after logout (401)", call("POST", "/auth/refresh", body={"refresh_token": rotated["refresh_token"]}), 401)
+    expect("other device still signed in after this device logged out", call("GET", "/auth/test-token", first["access_token"]), 200)
+    expect("logout all devices", call("POST", "/auth/logout", first["access_token"],
+                                      {"refresh_token": first["refresh_token"], "all_devices": True}), 200)
+    expect("first device after logout from all devices (401)", call("GET", "/auth/test-token", first["access_token"]), 401)
 
     # ------------------------------------------------------------------- doctor domain
     d_email = f"smoke-doctor-{run}@smoke.medislot.test"

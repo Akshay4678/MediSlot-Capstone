@@ -14,9 +14,11 @@ Parameters:
     Description: Deployment environment.
 
 Resources:
-  # One row per user holding that user's CURRENT access token (jti).
-  # Writing a new token overwrites the row, so the previous token stops working at once;
-  # logout deletes the row. The authorizer reads it with a strongly consistent GetItem.
+  # One row per signed-in device: partition key user_id, sort key jti (the id of that device's access token).
+  # Login adds a row, refresh replaces only that device's row, logout deletes it (or all rows of the user).
+  # The authorizer reads its own row with a strongly consistent GetItem; expires_at is the TTL attribute.
+  # NOTE: changing the key schema makes CloudFormation REPLACE this table (the name is generated), so everybody
+  # has to sign in once after the deploy. Nothing else is stored in it.
   TokenActiveListTable:
     Type: AWS::DynamoDB::Table
     Properties:
@@ -24,9 +26,13 @@ Resources:
       AttributeDefinitions:
         - AttributeName: user_id
           AttributeType: S
+        - AttributeName: jti
+          AttributeType: S
       KeySchema:
         - AttributeName: user_id
           KeyType: HASH
+        - AttributeName: jti
+          KeyType: RANGE
       TimeToLiveSpecification:
         AttributeName: expires_at
         Enabled: true

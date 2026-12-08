@@ -6,7 +6,7 @@
 | The pipeline's packaging step ran `cp application/auth/* application/auth/` (source = destination), so new code never reached Lambda | Packaging copies the whole `application/` tree into the zip with Linux wheels |
 | `GET /auth/test-token` was routed but the handler only knew `/auth/test-access`, so it always answered 405 | Handler accepts both paths |
 | HTTP API cannot return 401 for a bad token and 403 for the wrong role | Migrated to a REST API with a REQUEST authorizer: 401 = missing/expired/tampered/replaced/logged-out, 403 = wrong role |
-| Access token never reached the active list in the deployed path | Login and refresh always write the user's single row in `TOKEN_ACTIVELIST` (and return the replaced jti in the log) |
+| Access token never reached the active list in the deployed path | Login and refresh always write the device's row (`user_id` + `jti`) in `TOKEN_ACTIVELIST`; several devices can be signed in at once |
 | Refresh token was reusable | Refresh now **rotates**: the old token is consumed with a conditional delete and a new one is issued |
 | Login results | Login returns tokens only (`access_token`, `token_type`, `expires_in`, `refresh_token`, `refresh_expires_in`) - no user details |
 | Logout | Deletes the user's active access token and **every** refresh token of that user |

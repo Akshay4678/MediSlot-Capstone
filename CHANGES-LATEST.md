@@ -1,5 +1,20 @@
 # Latest fixes
 
+## Several devices can be signed in at the same time
+* `TOKEN_ACTIVELIST` now has one row per device (partition key `user_id`, sort key `jti`). Login adds a row, so the website and the
+  phone both stay signed in; the authorizer looks up the token's own row. The refresh token remembers its device (`jti`):
+  refreshing replaces only that device's access token. At most `auth/max-active-sessions` (SSM, default 5) devices per user.
+* Logout signs out THIS device; send `{"all_devices": true}` to sign out everywhere.
+* The key schema changed, so CloudFormation replaces the (generated-name) table on the next deploy: everybody signs in once.
+
+## Waitlist cap is now atomic (no race, no stale-index count)
+* A per-patient counter item in the waitlist table is updated together with the queue row in ONE `TransactWriteItems`
+  (version check + counter write + conditional put), so two joins for different slots can never both take the fifth place and
+  the eventually consistent `patient-index` is no longer used to decide. Leave / accept / expiry / closed slot delete the row and
+  the counter attribute in one transaction. The counter stores each waitlist's slot end time, so finished waitlists that
+  DynamoDB's TTL removes silently stop counting and are cleaned at the next join. Waitlists created before this change are
+  counted from the queue on the first join. No new table and no IAM change.
+
 ## Sign-in showed "Your session form expired" even with valid details
 * The CSRF check only ran when a server session already existed, but the login and register forms carried no token.
   Once a browser had any session, every later login was rejected. The CSRF token now lives in the signed browser cookie,

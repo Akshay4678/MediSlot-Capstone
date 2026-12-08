@@ -6,12 +6,15 @@
 * Like DynamoDB it REJECTS: attribute names written without a #alias, placeholders that are not
   supplied, and supplied placeholders that the expression does not use.
 * A failed condition raises an error whose response code is ConditionalCheckFailedException.
+* transact_write_items (Put / Update / Delete / ConditionCheck) is all-or-nothing: every condition is checked
+  first and, if one is false, NOTHING is written and TransactionCanceledException carries one reason per item.
 * hooks: `on_get` is called after every get_item returns (tests use it to line threads up so that
   many bookings really read the same version before any of them writes).
 """
 
 import re
 import threading
+from types import SimpleNamespace
 
 MISSING = object()
 
@@ -131,7 +134,7 @@ class _Parser:
     # ---- update
     def update(self):
         self.take("SET")
-        changes = {}
+        changes, self.removes = {}, []
         while True:
             name = self.attr(self.take())
             self.take("=")
@@ -149,8 +152,18 @@ class _Parser:
                 self.take()
                 continue
             break
+        if (self.peek() or "").upper() == "REMOVE":
+            self.take()
+            while True:
+                self.removes.append(self.attr(self.take()))
+                if self.peek() != ",":
+                    break
+                self.take()
         if self.peek() is not None:
             raise ExpressionError(f"unexpected {self.peek()!r}")
+        for name in self.removes:
+            if name in changes:
+                raise ExpressionError(f"Two document paths overlap with each other: {name}")
         return changes
 
     def finish(self, names, values):
@@ -165,10 +178,13 @@ class FakeTable:
     `indexes` maps an index name to (partition attribute, sort attribute) for query(). `page_size` makes
     query() return LastEvaluatedKey after that many items, so callers that forget to loop are caught."""
 
-    def __init__(self, key, on_get=None, range_key=None, indexes=None, page_size=None):
+    def __init__(self, key, on_get=None, range_key=None, indexes=None, page_size=None, name=None):
         self.key, self.range_key, self.indexes, self.page_size = key, range_key, dict(indexes or {}), page_size
         self.items, self.lock, self.on_get = {}, threading.Lock(), on_get
         self.calls = []
+        # Like a boto3 Table resource: `.name`, and `.meta.client` for the table-level (transaction) API.
+        self.name = name or f"table-{id(self)}"
+        self.meta = SimpleNamespace(client=self)
 
     def _pk(self, source):
         return (source[self.key], source[self.range_key]) if self.range_key else source[self.key]
@@ -227,6 +243,8 @@ class FakeTable:
             if set(ExpressionAttributeNames or {}) != used_n or set(ExpressionAttributeValues or {}) != used_v:
                 raise ExpressionError("ExpressionAttributeNames/Values contain unused entries")
             base.update(changes)
+            for name in up.removes:
+                base.pop(name, None)
             self.items[self._pk(Key)] = base
         return {}
 
@@ -239,6 +257,64 @@ class FakeTable:
                 if not ok:
                     raise FakeClientError("ConditionalCheckFailedException", "The conditional request failed")
             self.items.pop(self._pk(Key), None)
+        return {}
+
+    # ------------------------------------------------------------------ transactions
+    def transact_write_items(self, TransactItems):
+        """All-or-nothing writes on THIS table (the tests keep each transaction inside one table)."""
+        if not 1 <= len(TransactItems) <= 100:
+            raise ExpressionError("a transaction needs between 1 and 100 items")
+        with self.lock:
+            self.calls.append("transact")
+            plans, touched = [], set()
+            for op in TransactItems:
+                (kind, p), = op.items()
+                if p["TableName"] != self.name:
+                    raise ExpressionError(f"unknown table {p['TableName']}")
+                source = p["Item"] if kind == "Put" else p["Key"]
+                pk = self._pk(source)
+                if pk in touched:
+                    raise ExpressionError("Transaction request cannot include multiple operations on one item")
+                touched.add(pk)
+                current = self.items.get(pk)
+                names, values = p.get("ExpressionAttributeNames"), p.get("ExpressionAttributeValues")
+                used_n, used_v, ok = set(), set(), True
+                if p.get("ConditionExpression"):
+                    ok, parser = self._check(p["ConditionExpression"], names, values, current)
+                    used_n |= parser.used_names
+                    used_v |= parser.used_values
+                changes, removes = {}, []
+                if kind == "Update" and (ok or current is not None):
+                    # like DynamoDB: a false condition on a MISSING item is reported as a cancelled condition,
+                    # the update expression (which may refer to attributes that are not there) is not evaluated
+                    base = dict(current) if current is not None else dict(p["Key"])
+                    up = _Parser(p["UpdateExpression"], names, values, base)
+                    changes, removes = up.update(), up.removes
+                    used_n |= up.used_names
+                    used_v |= up.used_values
+                elif kind == "Update":
+                    used_n |= set(names or {})
+                    used_v |= set(values or {})
+                if (names or values or p.get("ConditionExpression") or kind == "Update") and (
+                        set(names or {}) != used_n or set(values or {}) != used_v):
+                    raise ExpressionError("ExpressionAttributeNames/Values contain unused entries")
+                plans.append((kind, pk, p, current, ok, changes, removes))
+            reasons = [{"Code": "None" if plan[4] else "ConditionalCheckFailed"} for plan in plans]
+            if not all(plan[4] for plan in plans):
+                error = FakeClientError("TransactionCanceledException", "Transaction cancelled, please refer cancellation reasons")
+                error.response["CancellationReasons"] = reasons
+                raise error
+            for kind, pk, p, current, _, changes, removes in plans:
+                if kind == "Put":
+                    self.items[pk] = dict(p["Item"])
+                elif kind == "Delete":
+                    self.items.pop(pk, None)
+                elif kind == "Update":
+                    base = dict(current) if current is not None else dict(p["Key"])
+                    base.update(changes)
+                    for name in removes:
+                        base.pop(name, None)
+                    self.items[pk] = base
         return {}
 
     _COND = re.compile(r"^\s*(#\w+)\s*(=|<=|>=|<|>)\s*(:\w+)\s*$")

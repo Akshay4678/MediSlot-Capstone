@@ -1,16 +1,20 @@
 """MediSlot authentication routes: register, login, refresh, logout, test-token.
 
-Token model
-  * Access token : JWT (HS256, 15 min by default). The user's CURRENT access token is
-    tracked in TOKEN_ACTIVELIST (partition key user_id). Every login / refresh overwrites
-    that single row, so the previous access token is rejected at once by the authorizer.
-  * Refresh token: opaque random string. Only its SHA-256 hash is stored (REFRESH_TOKENS).
-    Refresh ROTATES the token: the old one is consumed atomically and a new one is issued.
-  * Logout       : deletes the user's active-list row and EVERY refresh token of that user.
+Token model (several devices can be signed in at the same time)
+  * Access token : JWT (HS256, 15 min by default). Every ACTIVE access token of a user is one row in
+    TOKEN_ACTIVELIST (partition key user_id, sort key jti). The authorizer accepts a token only if its own
+    row exists and has not expired. A login on the phone adds a row; it does not touch the website's row.
+    At most `auth/max-active-sessions` (default 5) rows per user: when a sixth device logs in, the row that
+    expires first is removed.
+  * Refresh token: opaque random string. Only its SHA-256 hash is stored (REFRESH_TOKENS), together with the
+    jti of the access token it belongs to. Refresh ROTATES the token: the old one is consumed atomically,
+    the access token of THAT device is replaced and a new refresh token is issued. Other devices are untouched.
+  * Logout       : signs out THIS device (its access-token row and the refresh token that was sent).
+    With {"all_devices": true} it removes every access-token row and every refresh token of the user.
   * Login responses never contain user details, only tokens.
 
-Lifetimes and the bcrypt work factor come from SSM (auth/access-token-ttl-seconds,
-auth/refresh-token-ttl-seconds, auth/bcrypt-work-factor).
+Lifetimes, the session cap and the bcrypt work factor come from SSM (auth/access-token-ttl-seconds,
+auth/refresh-token-ttl-seconds, auth/max-active-sessions, auth/bcrypt-work-factor).
 """
 
 import base64
@@ -54,6 +58,10 @@ def access_ttl():
 
 def refresh_ttl():
     return max(3600, config.get_int("auth/refresh-token-ttl-seconds", 12 * 60 * 60))
+
+
+def max_sessions():
+    return max(1, config.get_int("auth/max-active-sessions", 5))
 
 
 def bcrypt_rounds():
@@ -121,32 +129,58 @@ def _issue_access(user):
     return token, jti, exp
 
 
+def _active_rows(user_id):
+    """Every row of the user's active-list (one per signed-in device), strongly consistent."""
+    items, kwargs = [], {"KeyConditionExpression": Key("user_id").eq(str(user_id)), "ConsistentRead": True}
+    table = _table("TOKEN_ACTIVELIST_TABLE")
+    while True:
+        page = table.query(**kwargs)
+        items += page.get("Items", [])
+        last_key = page.get("LastEvaluatedKey")
+        if not last_key:
+            return items
+        kwargs["ExclusiveStartKey"] = last_key
+
+
 def _activate_jti(jti, user_id, expires_at):
-    """Make this the user's ONE active access token (replaces any previous one)."""
-    expires_at = int(expires_at)
-    if expires_at <= int(time.time()):
+    """Add this access token to the user's active tokens (other devices keep theirs).
+
+    The user keeps at most max_sessions() live tokens: the ones that expire first make room."""
+    expires_at, now = int(expires_at), int(time.time())
+    if expires_at <= now:
         raise ValueError("Cannot activate an already-expired access token")
-    result = _table("TOKEN_ACTIVELIST_TABLE").put_item(
-        Item={"user_id": str(user_id), "jti": str(jti), "expires_at": expires_at, "ttl": expires_at},
-        ReturnValues="ALL_OLD",
-    )
-    replaced = (result or {}).get("Attributes")
-    if replaced:
-        log.info("Replaced previous active access token jti=%s", replaced.get("jti"))
+    table = _table("TOKEN_ACTIVELIST_TABLE")
+    live = sorted((r for r in _active_rows(user_id) if int(r.get("expires_at", 0)) > now),
+                  key=lambda r: int(r["expires_at"]))
+    for row in live[:max(0, len(live) - max_sessions() + 1)]:
+        table.delete_item(Key={"user_id": str(user_id), "jti": row["jti"]})
+        log.info("SESSION_EVICTED user=%s jti=%s (more than %d signed-in devices)", user_id, row["jti"], max_sessions())
+    table.put_item(Item={"user_id": str(user_id), "jti": str(jti), "expires_at": expires_at, "ttl": expires_at})
+    log.info("SESSION_STARTED user=%s jti=%s active_devices=%d", user_id, jti, min(len(live) + 1, max_sessions()))
 
 
-def _deactivate_user_token(user_id):
-    _table("TOKEN_ACTIVELIST_TABLE").delete_item(Key={"user_id": str(user_id)})
+def _deactivate_jti(user_id, jti):
+    """Sign out ONE device: remove only its access-token row."""
+    if jti:
+        _table("TOKEN_ACTIVELIST_TABLE").delete_item(Key={"user_id": str(user_id), "jti": str(jti)})
 
 
-def _store_refresh_token(user_id):
-    """Create an opaque refresh token; only its hash is stored."""
+def _deactivate_all_tokens(user_id):
+    """Sign out EVERY device of the user."""
+    table = _table("TOKEN_ACTIVELIST_TABLE")
+    for row in _active_rows(user_id):
+        table.delete_item(Key={"user_id": str(user_id), "jti": row["jti"]})
+
+
+def _store_refresh_token(user_id, jti):
+    """Create an opaque refresh token for the device whose access token has this jti; only its hash is stored."""
     token = secrets.token_urlsafe(48)
     now = int(time.time())
     expires_at = now + refresh_ttl()
     _table("REFRESH_TOKEN_TABLE").put_item(Item={
         "token_hash": _hash_token(token),
         "user_id": str(user_id),
+        "jti": str(jti),  # the access token (device) this refresh token renews
         "created_at": now,
         "expires_at": expires_at,  # DynamoDB TTL attribute
     })
@@ -271,8 +305,8 @@ def _login(body, path_role):
         return _json_error(401, "INVALID_CREDENTIALS", "Email or password is incorrect.")
 
     access_token, jti, exp = _issue_access(user)
-    refresh_token, refresh_exp = _store_refresh_token(user["user_id"])
-    _activate_jti(jti, user["user_id"], exp)  # replaces the previous active token
+    refresh_token, refresh_exp = _store_refresh_token(user["user_id"], jti)
+    _activate_jti(jti, user["user_id"], exp)  # adds this device; other devices stay signed in
 
     # Tokens only: no user details are returned by login.
     return response(200, {
@@ -310,8 +344,9 @@ def _refresh(body):
         return _json_error(401, "INACTIVE_ACCOUNT", "This account is not active.")
 
     access_token, jti, exp = _issue_access(user)
-    new_refresh, refresh_exp = _store_refresh_token(user["user_id"])
-    _activate_jti(jti, user["user_id"], exp)  # replaces the previous active token
+    new_refresh, refresh_exp = _store_refresh_token(user["user_id"], jti)
+    _deactivate_jti(user["user_id"], old.get("jti"))  # this device's previous access token
+    _activate_jti(jti, user["user_id"], exp)  # other devices are not affected
     return response(200, {
         "access_token": access_token,
         "token_type": "Bearer",
@@ -332,13 +367,18 @@ def _logout(event, body):
         return _json_error(401, "INVALID_ACCESS_TOKEN", "A valid, unexpired signed access token is required for logout.")
 
     user_id = str(claims["sub"])
-    _deactivate_user_token(user_id)
-    # Strongly consistent delete of the presented token first (the GSI query below is
-    # eventually consistent), then every other refresh token of this user.
+    # The refresh token that was sent is always deleted by its own key (strongly consistent).
     presented = body.get("refresh_token")
     if isinstance(presented, str) and presented:
         _table("REFRESH_TOKEN_TABLE").delete_item(Key={"token_hash": _hash_token(presented)})
-    _delete_all_refresh_tokens(user_id)
+    if body.get("all_devices") is True:
+        # Sign out everywhere: every access token and (through the eventually consistent index) every refresh token.
+        _deactivate_all_tokens(user_id)
+        _delete_all_refresh_tokens(user_id)
+        log.info("LOGOUT_ALL_DEVICES user=%s", user_id)
+        return response(200, {"message": "Logged out of all devices."})
+    _deactivate_jti(user_id, claims.get("jti"))
+    log.info("LOGOUT_THIS_DEVICE user=%s jti=%s", user_id, claims.get("jti"))
     return response(200, {"message": "Logged out successfully."})
 
 

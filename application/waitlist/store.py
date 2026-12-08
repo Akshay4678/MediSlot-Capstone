@@ -12,7 +12,19 @@ WaitlistTable   one item per waiting patient per slot
                    days, so reads also ignore rows whose expire_time has passed)
     status         WAITING | OFFERED     (a patient who left, accepted or lost an offer has no item)
     GSI order-index    slot_id + joined_at   -> the queue, ordered by join time (first in, first offered)
-    GSI patient-index  patient_id + slot_id  -> "my waitlists" and the at-most-5 rule
+    GSI patient-index  patient_id + slot_id  -> "my waitlists" (display only: it is eventually consistent, so
+                                                it is NOT used to enforce the at-most-5 rule)
+
+    One COUNTER item per patient lives in the same table (slot_id = "COUNT#<patient_id>", patient_id = "#counter"):
+        version      N       bumped by every write (optimistic lock for joins)
+        w#<slot_id>  N       one attribute per waitlist the patient is in; the value is the epoch second the slot ends
+    The cap of 5 is enforced by ONE TransactWriteItems: "counter is still at the version I read" + "write the
+    counter with this slot added" + "put the queue row (conditionally)" succeed or fail TOGETHER, so two
+    concurrent joins can never both take the fifth place and a lagging GSI can never hide a waitlist. Leaving,
+    accepting an offer, an expired offer and closing a slot remove the queue row and the counter attribute in
+    one transaction. The value is an END TIME, not a plain number, because DynamoDB's TTL deletes finished
+    queue rows silently (no code runs): a waitlist whose slot has ended simply stops counting and the next
+    join removes it from the counter ("coordinated expiry cleanup").
 
 HoldOffersTable one item per LIVE hold offer
     partition key  offer_id
@@ -29,13 +41,40 @@ winning the same held seat.
 """
 
 import calendar
+import random
+import time
 
-from application.booking.errors import is_conditional_failure
+from application.booking.errors import ContentionExceeded, is_conditional_failure
 
 WAITING, OFFERED = "WAITING", "OFFERED"
 # HoldOffersTable stores only live offers. Terminal outcomes are removed after the
 # appointment/seat hand-off is complete; appointments are the durable record for accepts.
 LIVE = "LIVE"
+
+
+COUNTER_SORT = "#counter"            # the patient_id attribute of a counter item (no real patient has this id)
+SLOT_PREFIX = "w#"                   # counter attribute holding one waitlist: w#<slot_id> -> slot end (epoch)
+NEVER = 4102444800                   # 2100-01-01: "does not expire" for a row written without an end time
+
+
+class WaitlistFull(Exception):
+    """The patient is already on the maximum number of waitlists."""
+
+    def __init__(self, limit):
+        super().__init__(f"already on {limit} waitlists")
+        self.limit = limit
+
+
+def _counter_key(patient_id):
+    return {"slot_id": f"COUNT#{patient_id}", "patient_id": COUNTER_SORT}
+
+
+def _transaction_reasons(exc):
+    """Per-item reasons of a cancelled transaction (e.g. ["ConditionalCheckFailed", "None"]), else None."""
+    response = getattr(exc, "response", None) or {}
+    if (response.get("Error") or {}).get("Code") != "TransactionCanceledException":
+        return None
+    return [r.get("Code") for r in response.get("CancellationReasons", [])]
 
 
 def epoch(naive_utc):
@@ -82,23 +121,85 @@ class WaitlistStore:
         self.queue, self.offers = queue_table, offers_table
 
     # ------------------------------------------------------------------ the queue
-    def join(self, slot_id, patient_id, entry_id, now, expire_time=None):
+    def join(self, slot_id, patient_id, entry_id, now, expire_time=None, limit=None, attempts=6):
         """Add the patient to the end of the queue. Returns False if they are already in it.
-        expire_time: naive UTC end of the slot; it becomes the row's TTL attribute."""
+        expire_time: naive UTC end of the slot; it becomes the row's TTL attribute.
+        limit: the most waitlists one patient may be on; raises WaitlistFull when the patient is at it.
+
+        The counter item and the queue row are written in ONE transaction (see the module docstring); if another
+        join or leave changed the counter in the meantime the transaction is cancelled, nothing is written and
+        the whole decision is taken again from a fresh read (at most `attempts` times)."""
+        until = epoch(expire_time) if expire_time is not None else NEVER
         item = {"slot_id": slot_id, "patient_id": patient_id, "entry_id": entry_id,
                 "joined_at": iso(now), "status": WAITING}
         if expire_time is not None:
-            item["expire_time"] = epoch(expire_time)
-        try:
-            self.queue.put_item(
-                Item=item,
-                ConditionExpression="attribute_not_exists(#sid)",
-                ExpressionAttributeNames={"#sid": "slot_id"})
-            return True
-        except Exception as exc:  # noqa: BLE001
-            if is_conditional_failure(exc):
+            item["expire_time"] = until
+        mine, cutoff = SLOT_PREFIX + slot_id, epoch(now)
+        for attempt in range(1, attempts + 1):
+            counter = self._counter(patient_id)
+            if counter is None:
+                # First use, or waitlists that were created before the counter existed: start from the queue itself.
+                live = {SLOT_PREFIX + e["slot_id"]: int(e.get("expire_time", NEVER))
+                        for e in self.entries_for_patient(patient_id, now)}
+                expired, version = [], None
+            else:
+                live, version = self._split_counter(counter, cutoff), int(counter.get("version", 0))
+                expired = [n for n in counter if n.startswith(SLOT_PREFIX) and n not in live and n != mine]
+            if mine in live and self.get_entry(slot_id, patient_id):
                 return False
-            raise
+            live.pop(mine, None)  # a counter entry without a queue row (deleted by hand) is simply overwritten
+            if limit is not None and len(live) >= int(limit):
+                raise WaitlistFull(limit)
+            try:
+                self._transact([self._counter_write(patient_id, version, live, expired, mine, until),
+                                {"Put": {"TableName": self.queue.name, "Item": item,
+                                         "ConditionExpression": "attribute_not_exists(#sid)",
+                                         "ExpressionAttributeNames": {"#sid": "slot_id"}}}])
+                return True
+            except Exception as exc:  # noqa: BLE001
+                reasons = _transaction_reasons(exc)
+                if reasons is None:
+                    raise
+                if len(reasons) > 1 and reasons[1] == "ConditionalCheckFailed":
+                    return False  # the queue row exists: already waiting for this slot
+                if attempt == attempts:
+                    break
+                time.sleep(random.random() * 0.025 * attempt)  # lost to another join/leave of this patient: read again
+        raise ContentionExceeded(attempts)
+
+    # ---- the per-patient counter
+    def _counter(self, patient_id):
+        item = self.queue.get_item(Key=_counter_key(patient_id), ConsistentRead=True).get("Item")
+        return dict(item) if item else None
+
+    @staticmethod
+    def _split_counter(counter, cutoff):
+        """{attribute: slot end} of the waitlists that still count (their slot has not ended yet)."""
+        return {n: int(v) for n, v in counter.items() if n.startswith(SLOT_PREFIX) and int(v) > cutoff}
+
+    def _counter_write(self, patient_id, version, live, expired, mine, until):
+        """The counter half of a join: create the counter, or bump its version and add this slot."""
+        if version is None:
+            return {"Put": {"TableName": self.queue.name,
+                            "Item": {**_counter_key(patient_id), "version": 1, **live, mine: until},
+                            "ConditionExpression": "attribute_not_exists(#sid)",
+                            "ExpressionAttributeNames": {"#sid": "slot_id"}}}
+        names, values = {"#v": "version", "#w": mine}, {":one": 1, ":ver": version, ":until": until}
+        expression = "SET #v = #v + :one, #w = :until"
+        if expired:  # finished waitlists leave the counter in the same write
+            names.update({f"#x{i}": name for i, name in enumerate(expired)})
+            expression += " REMOVE " + ", ".join(f"#x{i}" for i in range(len(expired)))
+        return {"Update": {"TableName": self.queue.name, "Key": _counter_key(patient_id), "UpdateExpression": expression,
+                           "ConditionExpression": "#v = :ver", "ExpressionAttributeNames": names,
+                           "ExpressionAttributeValues": values}}
+
+    def _transact(self, operations):
+        return self.queue.meta.client.transact_write_items(TransactItems=operations)
+
+    def waitlist_count(self, patient_id, now):
+        """How many waitlists the patient is on right now (strongly consistent, from the counter)."""
+        counter = self._counter(patient_id)
+        return len(self._split_counter(counter, epoch(now))) if counter else 0
 
     def get_entry(self, slot_id, patient_id):
         item = self.queue.get_item(Key={"slot_id": slot_id, "patient_id": patient_id}, ConsistentRead=True).get("Item")
@@ -139,8 +240,35 @@ class WaitlistStore:
     def unclaim(self, slot_id, patient_id):
         return self._set_entry_status(slot_id, patient_id, OFFERED, WAITING)
 
-    def remove(self, slot_id, patient_id):
-        self.queue.delete_item(Key={"slot_id": slot_id, "patient_id": patient_id})
+    def remove(self, slot_id, patient_id, attempts=5):
+        """Delete the queue row and take the slot out of the patient's counter in ONE transaction.
+
+        Safe to call twice (deleting a missing row and removing a missing counter attribute are no-ops).
+        The version is bumped, so a join that read the counter before this leave has to read it again.
+        A patient who has no counter yet (rows from before the counter existed) just loses the queue row: the
+        next join builds the counter from the rows that are left."""
+        operations = [
+            {"Delete": {"TableName": self.queue.name, "Key": {"slot_id": slot_id, "patient_id": patient_id}}},
+            {"Update": {"TableName": self.queue.name, "Key": _counter_key(patient_id),
+                        "UpdateExpression": "SET #v = #v + :one REMOVE #w",
+                        "ConditionExpression": "attribute_exists(#v)",
+                        "ExpressionAttributeNames": {"#v": "version", "#w": SLOT_PREFIX + slot_id},
+                        "ExpressionAttributeValues": {":one": 1}}}]
+        for attempt in range(1, attempts + 1):
+            try:
+                self._transact(operations)
+                return
+            except Exception as exc:  # noqa: BLE001
+                reasons = _transaction_reasons(exc)
+                code = (getattr(exc, "response", None) or {}).get("Error", {}).get("Code")
+                if reasons is None and code != "TransactionConflictException":
+                    raise
+                if reasons and len(reasons) > 1 and reasons[1] == "ConditionalCheckFailed" and self._counter(patient_id) is None:
+                    self.queue.delete_item(Key={"slot_id": slot_id, "patient_id": patient_id})
+                    return
+                if attempt == attempts:
+                    raise
+                time.sleep(random.random() * 0.025 * attempt)
 
     # ------------------------------------------------------------------ offers
     def create_offer(self, offer_id, slot_id, patient_id, now, expires_at):

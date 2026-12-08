@@ -50,15 +50,20 @@ class FakeKey:
 class FakeTable:
     def __init__(self, store, key):
         self.items = store
-        self.key = key
+        self.key = key if isinstance(key, tuple) else (key,)
+
+    def _k(self, source):
+        """The primary key of an item: the value itself, or a tuple for a partition + sort key."""
+        values = tuple(source[name] for name in self.key)
+        return values[0] if len(values) == 1 else values
 
     def get_item(self, Key, **kwargs):
-        item = self.items.get(Key[self.key])
+        item = self.items.get(self._k(Key))
         return {"Item": copy.deepcopy(item)} if item else {}
 
     def put_item(self, Item, ReturnValues=None, **kwargs):
-        old = self.items.get(Item[self.key])
-        self.items[Item[self.key]] = copy.deepcopy(Item)
+        old = self.items.get(self._k(Item))
+        self.items[self._k(Item)] = copy.deepcopy(Item)
 
         return {
             "Attributes": copy.deepcopy(old)
@@ -72,7 +77,7 @@ class FakeTable:
         ReturnValues=None,
         **kw
     ):
-        item = self.items.get(Key[self.key])
+        item = self.items.get(self._k(Key))
 
         if ConditionExpression:
             if (
@@ -82,7 +87,7 @@ class FakeTable:
             ):
                 raise ClientError("ConditionalCheckFailedException")
 
-        self.items.pop(Key[self.key], None)
+        self.items.pop(self._k(Key), None)
 
         return {
             "Attributes": item
@@ -109,7 +114,7 @@ class FakeDDB:
 
         self.keys = {
             "dev-medislot-refresh-tokens": "token_hash",
-            "dev-medislot-token-activelist-v2": "user_id"
+            "dev-medislot-token-activelist-v2": ("user_id", "jti")
         }
 
     def Table(self, name):
@@ -347,9 +352,8 @@ def test_login_stores_one_active_token_and_a_hashed_refresh_record(env):
 
     active = env.stores["dev-medislot-token-activelist-v2"]
 
-    assert list(active) == ["user-1"]
-    assert active["user-1"]["jti"] == c["jti"]
-    assert active["user-1"]["ttl"] == c["exp"]
+    assert list(active) == [("user-1", c["jti"])]
+    assert active[("user-1", c["jti"])]["ttl"] == c["exp"]
 
     refresh = env.stores["dev-medislot-refresh-tokens"][
         ah._hash_token(data["refresh_token"])
@@ -358,24 +362,53 @@ def test_login_stores_one_active_token_and_a_hashed_refresh_record(env):
     assert set(refresh) == {
         "token_hash",
         "user_id",
+        "jti",
         "created_at",
         "expires_at"
     }
 
+    assert refresh["jti"] == c["jti"]  # the refresh token knows which device it renews
     assert data["refresh_token"] not in json.dumps(refresh)
     assert valid(data["access_token"])
 
 
-def test_second_login_replaces_the_first_access_token(env):
-    first = login()["access_token"]
-    second = login()["access_token"]
+def test_second_login_keeps_the_first_device_signed_in(env):
+    """The website and the phone can be signed in at the same time."""
+    first = login()
+    second = login()
 
-    assert not valid(first)
-    assert valid(second)
+    assert valid(first["access_token"])
+    assert valid(second["access_token"])
+    assert first["refresh_token"] != second["refresh_token"]
 
     assert len(
         env.stores["dev-medislot-token-activelist-v2"]
-    ) == 1
+    ) == 2
+
+    # Both refresh tokens work, and refreshing one device does not sign the other out.
+    status, data = call("/auth/refresh", {"refresh_token": first["refresh_token"]})
+    assert status == 200, data
+    assert not valid(first["access_token"])
+    assert valid(data["access_token"])
+    assert valid(second["access_token"])
+    assert call("/auth/refresh", {"refresh_token": second["refresh_token"]})[0] == 200
+
+    assert len(env.stores["dev-medislot-token-activelist-v2"]) == 2
+
+
+def test_only_the_newest_sessions_are_kept_when_there_are_too_many(env, monkeypatch):
+    monkeypatch.setattr(ah, "max_sessions", lambda: 2)
+
+    first = login()["access_token"]
+    time.sleep(1.1)  # the token that expires first is the one that makes room
+    second = login()["access_token"]
+    time.sleep(1.1)
+    third = login()["access_token"]
+
+    assert not valid(first)
+    assert valid(second)
+    assert valid(third)
+    assert len(env.stores["dev-medislot-token-activelist-v2"]) == 2
 
 
 def test_refresh_rotates_refresh_token_and_replaces_access_token(env):
@@ -409,8 +442,9 @@ def test_unknown_refresh_token_rejected():
     )[0] == 401
 
 
-def test_logout_removes_active_access_and_all_refresh_tokens_for_user(env):
+def test_logout_all_devices_removes_every_access_and_refresh_token_of_the_user(env):
     data = login()
+    login()  # a second device
 
     other = "another-refresh-token"
 
@@ -431,7 +465,7 @@ def test_logout_removes_active_access_and_all_refresh_tokens_for_user(env):
 
     status, body = call(
         "/auth/logout",
-        {"refresh_token": data["refresh_token"]},
+        {"refresh_token": data["refresh_token"], "all_devices": True},
         {"Authorization": "Bearer " + data["access_token"]}
     )
 
@@ -448,6 +482,24 @@ def test_logout_removes_active_access_and_all_refresh_tokens_for_user(env):
         "/auth/refresh",
         {"refresh_token": data["refresh_token"]}
     )[0] == 401
+
+
+def test_logout_signs_out_only_this_device(env):
+    website = login()
+    phone = login()
+
+    status, body = call(
+        "/auth/logout",
+        {"refresh_token": phone["refresh_token"]},
+        {"Authorization": "Bearer " + phone["access_token"]}
+    )
+
+    assert status == 200, body
+    assert not valid(phone["access_token"])
+    assert call("/auth/refresh", {"refresh_token": phone["refresh_token"]})[0] == 401
+
+    assert valid(website["access_token"])
+    assert call("/auth/refresh", {"refresh_token": website["refresh_token"]})[0] == 200
 
 
 def test_logout_requires_a_valid_token():
@@ -506,7 +558,7 @@ def test_authorizer_requires_active_list_entry(env):
 
     assert valid(token)
 
-    env.stores["dev-medislot-token-activelist-v2"].pop("user-1")
+    env.stores["dev-medislot-token-activelist-v2"].pop(("user-1", claims(token)["jti"]))
 
     assert not valid(token)
 

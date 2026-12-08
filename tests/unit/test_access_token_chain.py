@@ -29,9 +29,14 @@ SECRET = "test-secret-" * 5
 STORE = {}
 
 TABLE_KEYS = {
-    "dev-medislot-refresh-tokens-m3": "token_hash",
-    "dev-medislot-token-activelist-m3": "user_id",
+    "dev-medislot-refresh-tokens-m3": ("token_hash",),
+    "dev-medislot-token-activelist-m3": ("user_id", "jti"),
 }
+
+
+def _pk(key_names, source):
+    values = tuple(source[name] for name in key_names)
+    return values[0] if len(values) == 1 else values
 
 
 class FakeSSM:
@@ -54,11 +59,11 @@ class Table:
         STORE.setdefault(name, {})
 
     def get_item(self, Key, ConsistentRead=False, **kwargs):
-        item = STORE[self.name].get(Key[self.key])
+        item = STORE[self.name].get(_pk(self.key, Key))
         return {"Item": copy.deepcopy(item)} if item else {}
 
     def put_item(self, Item, **kwargs):
-        STORE[self.name][Item[self.key]] = copy.deepcopy(Item)
+        STORE[self.name][_pk(self.key, Item)] = copy.deepcopy(Item)
         return {}
 
     def delete_item(
@@ -69,7 +74,7 @@ class Table:
         ReturnValues=None,
         **kwargs
     ):
-        item = STORE[self.name].get(Key[self.key])
+        item = STORE[self.name].get(_pk(self.key, Key))
 
         if ConditionExpression:
             now = ExpressionAttributeValues[":now"]
@@ -81,7 +86,7 @@ class Table:
                     }
                 })
 
-        removed = STORE[self.name].pop(Key[self.key], None)
+        removed = STORE[self.name].pop(_pk(self.key, Key), None)
 
         if ReturnValues == "ALL_OLD" and removed:
             return {"Attributes": copy.deepcopy(removed)}
@@ -300,9 +305,12 @@ def test_login_stores_one_active_token_and_12_hour_refresh_record():
     assert set(refresh_record) == {
         "token_hash",
         "user_id",
+        "jti",
         "created_at",
         "expires_at",
     }
+
+    assert refresh_record["jti"] == token_claims["jti"]
 
     assert isinstance(refresh_record["created_at"], int)
     assert isinstance(refresh_record["expires_at"], int)
@@ -316,9 +324,9 @@ def test_login_stores_one_active_token_and_12_hour_refresh_record():
         "dev-medislot-token-activelist-m3"
     ]
 
-    assert list(active_records) == ["1001"]
+    assert list(active_records) == [("1001", token_claims["jti"])]
 
-    active = active_records["1001"]
+    active = active_records[("1001", token_claims["jti"])]
 
     assert active["jti"] == token_claims["jti"]
     assert active["user_id"] == "1001"
@@ -348,10 +356,9 @@ def test_refresh_replaces_previous_active_access_token():
         STORE["dev-medislot-token-activelist-m3"]
     ) == 1
 
-    assert (
-        STORE["dev-medislot-token-activelist-m3"]["1001"]["jti"]
-        == claims(new_access)["jti"]
-    )
+    assert list(STORE["dev-medislot-token-activelist-m3"]) == [
+        ("1001", claims(new_access)["jti"])
+    ]
 
 
 def test_expired_or_unknown_refresh_token_rejected():
@@ -363,7 +370,7 @@ def test_expired_or_unknown_refresh_token_rejected():
     )[0] == 401
 
 
-def test_logout_removes_active_access_and_all_refresh_tokens_for_user():
+def test_logout_all_devices_removes_active_access_and_all_refresh_tokens_for_user():
     reset()
 
     access, refresh = login()
@@ -382,7 +389,7 @@ def test_logout_removes_active_access_and_all_refresh_tokens_for_user():
 
     status, data = call(
         "/auth/logout",
-        {},
+        {"all_devices": True},
         {"authorization": "Bearer " + access},
     )
 
@@ -437,6 +444,6 @@ def test_authorizer_requires_active_list_entry():
 
     assert valid(access)
 
-    STORE["dev-medislot-token-activelist-m3"].pop("1001")
+    STORE["dev-medislot-token-activelist-m3"].pop(("1001", claims(access)["jti"]))
 
     assert not valid(access)

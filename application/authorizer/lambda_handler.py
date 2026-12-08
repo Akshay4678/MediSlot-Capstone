@@ -8,9 +8,9 @@ Outcomes
     authorizer context. Handlers read the acting user ONLY from that context.
 
 A token is valid only if (1) its HS256 signature, expiry, issuer and claims check out
-and (2) its jti is the ONE entry in the TOKEN_ACTIVELIST table for that user. Issuing a
-new access token (login / refresh) overwrites that entry, so the previous token stops
-working immediately; logout deletes it.
+and (2) the TOKEN_ACTIVELIST table has a row (user_id, jti) for it. Every signed-in device has its own row,
+so several devices work at the same time. Refreshing replaces only that device's row; logout deletes it
+(or all of the user's rows when the user signs out of all devices).
 
 Required environment variables: JWT_SECRET_PARAMETER_NAME, TOKEN_ACTIVELIST_TABLE,
 JWT_ISSUER (optional, default "medislot").
@@ -70,16 +70,15 @@ def get_jwt_secret():
 
 
 def is_token_active(token_id, subject=None):
-    """True only if this jti is the user's current entry in the active list."""
+    """True only if this token has its own row in the active list (one row per signed-in device)."""
     table_name = os.environ.get("TOKEN_ACTIVELIST_TABLE")
     if not table_name:
         raise RuntimeError("TOKEN_ACTIVELIST_TABLE is not configured")
-    if not subject:
+    if not subject or not token_id:
         return False
-    item = dynamodb.Table(table_name).get_item(Key={"user_id": str(subject)}, ConsistentRead=True).get("Item")
-    if not item or int(item.get("expires_at", 0)) <= int(time.time()):
-        return False
-    return hmac.compare_digest(str(item.get("jti", "")), str(token_id))
+    item = dynamodb.Table(table_name).get_item(
+        Key={"user_id": str(subject), "jti": str(token_id)}, ConsistentRead=True).get("Item")
+    return bool(item) and int(item.get("expires_at", 0)) > int(time.time())
 
 
 def verify_access_token(token, check_active=True):

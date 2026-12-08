@@ -379,6 +379,11 @@ Resources:
                   - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${HoldOffersTableName}'
                   - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${HoldOffersTableName}/index/*'
                   - !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${DispatchLogTableName}'
+              - Sid: MigrateWaitlistCounters
+                # Only for the one-off job {"job": "migrate_waitlist_counters"}: it scans this one small table.
+                Effect: Allow
+                Action: dynamodb:Scan
+                Resource: !Sub 'arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${WaitlistTableName}'
               - Sid: PublishEvents
                 Effect: Allow
                 Action: events:PutEvents

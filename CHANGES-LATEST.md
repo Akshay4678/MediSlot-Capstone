@@ -1,5 +1,12 @@
 # Latest fixes
 
+## Waitlist counter now uses one `waitlists` Map
+* The per-patient counter item is `{slot_id: "COUNT#<patient>", patient_id: "#counter", version, waitlists: {<slot_id>: <slot end epoch>}}`
+  instead of one `w#<slot_id>` attribute per waitlist. Same atomic `TransactWriteItems`, same cap, easier to read and to extend.
+* Old counters are converted automatically by the next join or leave. To convert them all at once run the jobs Lambda with
+  `{"job": "migrate_waitlist_counters"}` (it returns `{"converted": n}`; running it twice is safe). The table definition does not
+  change (no key or index change), so no table has to be deleted.
+
 ## Several devices can be signed in at the same time
 * `TOKEN_ACTIVELIST` now has one row per device (partition key `user_id`, sort key `jti`). Login adds a row, so the website and the
   phone both stay signed in; the authorizer looks up the token's own row. The refresh token remembers its device (`jti`):

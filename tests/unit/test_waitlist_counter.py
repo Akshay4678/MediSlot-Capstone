@@ -26,12 +26,31 @@ def counter(store, patient):
 
 
 def slots_in_counter(store, patient):
-    return sorted(k[len(wl.SLOT_PREFIX):] for k in counter(store, patient) if k.startswith(wl.SLOT_PREFIX))
+    return sorted(counter(store, patient)[wl.WAITLISTS_ATTR])
+
+
+def put_old_layout_counter(store, patient, slots, version=7):
+    """A counter written by the previous version of the code: one w#<slot_id> attribute per waitlist."""
+    store.queue.items[(f"COUNT#{patient}", wl.COUNTER_SORT)] = {
+        "slot_id": f"COUNT#{patient}", "patient_id": wl.COUNTER_SORT, "version": version,
+        **{wl.SLOT_PREFIX + slot: wl.epoch(END) for slot in slots}}
+    for slot in slots:
+        store.queue.put_item(Item={"slot_id": slot, "patient_id": patient, "entry_id": "e", "status": wl.WAITING,
+                                   "joined_at": "2026-12-01", "expire_time": wl.epoch(END)})
 
 
 @pytest.fixture
 def store():
     return make_deps().waitlist
+
+
+def test_the_counter_item_has_one_waitlists_map(store):
+    join(store, "P101", "S101", ends=NOW + timedelta(hours=1))
+    join(store, "P101", "S102", ends=NOW + timedelta(hours=2))
+
+    assert store.queue.items[("COUNT#P101", "#counter")] == {
+        "slot_id": "COUNT#P101", "patient_id": "#counter", "version": 2,
+        "waitlists": {"S101": wl.epoch(NOW + timedelta(hours=1)), "S102": wl.epoch(NOW + timedelta(hours=2))}}
 
 
 def test_a_patient_can_join_up_to_the_limit_and_no_further(store):
@@ -193,3 +212,52 @@ def test_closing_a_slot_removes_every_waiting_patient_from_their_counters(store)
 
     assert slots_in_counter(store, "p1") == ["s1"]
     assert slots_in_counter(store, "p2") == []
+
+
+# ----------------------------------------------------------------------------- the old layout (w#<slot> attributes)
+def test_an_old_layout_counter_is_still_counted_and_converted_by_the_next_join(store):
+    put_old_layout_counter(store, "p1", ["a", "b", "c", "d"])
+
+    assert join(store, "p1", "e") is True  # the fifth place
+
+    item = counter(store, "p1")
+    assert sorted(item[wl.WAITLISTS_ATTR]) == ["a", "b", "c", "d", "e"]
+    assert not any(name.startswith(wl.SLOT_PREFIX) for name in item), "the w#... attributes were removed"
+    assert item["version"] == 8
+    with pytest.raises(wl.WaitlistFull):
+        join(store, "p1", "f")
+
+
+def test_an_old_layout_counter_is_converted_by_a_leave_that_does_not_lose_the_others(store):
+    put_old_layout_counter(store, "p1", ["a", "b", "c"])
+
+    store.remove("b", "p1")  # an old-layout counter still works for a leave ...
+    assert [k for k in counter(store, "p1") if k.startswith(wl.SLOT_PREFIX)] == ["w#a", "w#c"]
+
+    assert join(store, "p1", "d") is True  # ... and the next join converts it
+    assert sorted(counter(store, "p1")[wl.WAITLISTS_ATTR]) == ["a", "c", "d"]
+
+
+def test_migrate_counters_converts_every_old_counter_once(store):
+    put_old_layout_counter(store, "p1", ["a", "b"])
+    put_old_layout_counter(store, "p2", ["c"])
+    join(store, "p3", "x")  # already in the new layout
+    store.queue.put_item(Item={"slot_id": "a", "patient_id": "p9", "entry_id": "e", "status": wl.WAITING})  # a normal row
+
+    assert store.migrate_counters(NOW) == 2
+    assert store.migrate_counters(NOW) == 0  # running it again changes nothing
+
+    assert counter(store, "p1")[wl.WAITLISTS_ATTR] == {"a": wl.epoch(END), "b": wl.epoch(END)}
+    assert counter(store, "p2")[wl.WAITLISTS_ATTR] == {"c": wl.epoch(END)}
+    assert sorted(counter(store, "p3")[wl.WAITLISTS_ATTR]) == ["x"]
+    assert not [k for k in counter(store, "p1") if k.startswith(wl.SLOT_PREFIX)]
+    assert store.waitlist_count("p1", NOW) == 2
+
+
+def test_migrate_counters_drops_waitlists_whose_slot_has_ended(store):
+    put_old_layout_counter(store, "p1", ["a"])
+    store.queue.items[("COUNT#p1", wl.COUNTER_SORT)]["w#gone"] = wl.epoch(NOW - timedelta(hours=1))
+
+    store.migrate_counters(NOW)
+
+    assert sorted(counter(store, "p1")[wl.WAITLISTS_ATTR]) == ["a"]

@@ -6,6 +6,8 @@
 * Like DynamoDB it REJECTS: attribute names written without a #alias, placeholders that are not
   supplied, and supplied placeholders that the expression does not use.
 * A failed condition raises an error whose response code is ConditionalCheckFailedException.
+* Document paths in SET / REMOVE ("#map.#key") are supported; like DynamoDB, writing or removing below a map
+  that does not exist is refused (ValidationException), after the condition has been evaluated.
 * transact_write_items (Put / Update / Delete / ConditionCheck) is all-or-nothing: every condition is checked
   first and, if one is false, NOTHING is written and TransactionCanceledException carries one reason per item.
 * hooks: `on_get` is called after every get_item returns (tests use it to line threads up so that
@@ -30,7 +32,29 @@ class ExpressionError(FakeClientError):
         super().__init__("ValidationException", message)
 
 
-_TOKEN = re.compile(r"\s*(<=|>=|<>|=|<|>|\(|\)|,|\+|-|#[A-Za-z_][\w]*|:[A-Za-z_][\w]*|[A-Za-z_][\w]*)")
+_TOKEN = re.compile(r"\s*(<=|>=|<>|=|<|>|\(|\)|,|\.|\+|-|#[A-Za-z_][\w]*|:[A-Za-z_][\w]*|[A-Za-z_][\w]*)")
+
+
+def _parent_map(base, path):
+    node = base
+    for part in path[:-1]:
+        node = node.get(part) if isinstance(node, dict) else None
+        if not isinstance(node, dict):
+            raise ExpressionError("The document path provided in the update expression is invalid for update")
+    return node
+
+
+def _apply(base, changes, removes):
+    """Apply SET and REMOVE document paths to a copy of an item (nested maps are copied first)."""
+    for path, value in changes.items():
+        _parent_map(base, path)[path[-1]] = value
+    for path in removes:
+        _parent_map(base, path).pop(path[-1], None)
+    return base
+
+
+def _deep(item):
+    return {k: (_deep(v) if isinstance(v, dict) else v) for k, v in item.items()}
 
 
 def _tokens(text):
@@ -132,11 +156,18 @@ class _Parser:
                 ">": left > right, ">=": left >= right}[op]
 
     # ---- update
+    def path(self):
+        parts = [self.attr(self.take())]
+        while self.peek() == ".":
+            self.take()
+            parts.append(self.attr(self.take()))
+        return tuple(parts)
+
     def update(self):
         self.take("SET")
         changes, self.removes = {}, []
         while True:
-            name = self.attr(self.take())
+            name = self.path()
             self.take("=")
             value = self.operand()
             while self.peek() in ("+", "-"):
@@ -155,15 +186,15 @@ class _Parser:
         if (self.peek() or "").upper() == "REMOVE":
             self.take()
             while True:
-                self.removes.append(self.attr(self.take()))
+                self.removes.append(self.path())
                 if self.peek() != ",":
                     break
                 self.take()
         if self.peek() is not None:
             raise ExpressionError(f"unexpected {self.peek()!r}")
         for name in self.removes:
-            if name in changes:
-                raise ExpressionError(f"Two document paths overlap with each other: {name}")
+            if any(name[:len(other)] == other or other[:len(name)] == name for other in changes):
+                raise ExpressionError(f"Two document paths overlap with each other: {'.'.join(name)}")
         return changes
 
     def finish(self, names, values):
@@ -235,18 +266,21 @@ class FakeTable:
                     if current is not None:
                         _Parser(UpdateExpression, ExpressionAttributeNames, ExpressionAttributeValues, current).update()
                     raise FakeClientError("ConditionalCheckFailedException", "The conditional request failed")
-            base = dict(current) if current is not None else dict(Key)
+            base = _deep(current) if current is not None else dict(Key)
             up = _Parser(UpdateExpression, ExpressionAttributeNames, ExpressionAttributeValues, base)
             changes = up.update()
             used_n |= up.used_names
             used_v |= up.used_values
             if set(ExpressionAttributeNames or {}) != used_n or set(ExpressionAttributeValues or {}) != used_v:
                 raise ExpressionError("ExpressionAttributeNames/Values contain unused entries")
-            base.update(changes)
-            for name in up.removes:
-                base.pop(name, None)
-            self.items[self._pk(Key)] = base
+            self.items[self._pk(Key)] = _apply(base, changes, up.removes)
         return {}
+
+    def scan(self, ExclusiveStartKey=None, **kwargs):
+        """Every item (no filter support: callers filter in Python)."""
+        with self.lock:
+            self.calls.append("scan")
+            return {"Items": [_deep(i) for i in self.items.values()]}
 
     def delete_item(self, Key, ConditionExpression=None, ExpressionAttributeNames=None, ExpressionAttributeValues=None):
         with self.lock:
@@ -304,17 +338,20 @@ class FakeTable:
                 error = FakeClientError("TransactionCanceledException", "Transaction cancelled, please refer cancellation reasons")
                 error.response["CancellationReasons"] = reasons
                 raise error
+            writes = []
             for kind, pk, p, current, _, changes, removes in plans:
                 if kind == "Put":
-                    self.items[pk] = dict(p["Item"])
+                    writes.append((pk, dict(p["Item"])))
                 elif kind == "Delete":
-                    self.items.pop(pk, None)
+                    writes.append((pk, None))
                 elif kind == "Update":
-                    base = dict(current) if current is not None else dict(p["Key"])
-                    base.update(changes)
-                    for name in removes:
-                        base.pop(name, None)
-                    self.items[pk] = base
+                    base = _deep(current) if current is not None else dict(p["Key"])
+                    writes.append((pk, _apply(base, changes, removes)))
+            for pk, value in writes:  # only now: a path error above leaves every item as it was
+                if value is None:
+                    self.items.pop(pk, None)
+                else:
+                    self.items[pk] = value
         return {}
 
     _COND = re.compile(r"^\s*(#\w+)\s*(=|<=|>=|<|>)\s*(:\w+)\s*$")

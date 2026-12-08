@@ -52,9 +52,22 @@ Every step checks the current state first, so a failed run can be repeated.
 
 
 ## Waitlist counter (per patient)
-`WAITLIST` also holds one counter item per patient (`slot_id = "COUNT#<patient_id>"`, `patient_id = "#counter"`) with a
-`version` and one attribute `w#<slot_id>` per waitlist, valued with the slot's end time (epoch seconds). A join is one
-`TransactWriteItems`: counter still at the version that was read + counter gets the slot + queue row put. Leaving, accepting,
-an expired offer and a closed slot delete the row and the attribute in one transaction. The cap of 5 therefore never depends on
-the eventually consistent `patient-index` or on the RDS lock. The end time makes the counter correct even though DynamoDB's TTL
-deletes finished queue rows silently: a waitlist whose slot has ended stops counting and the next join clears it.
+`WAITLIST` also holds one counter item per patient. Its sort key is the constant `#counter`:
+
+```json
+{
+  "slot_id": "COUNT#P101",
+  "patient_id": "#counter",
+  "version": 3,
+  "waitlists": { "S101": 1796787900, "S102": 1796791500, "S103": 1796795100 }
+}
+```
+`waitlists` is a Map of `slot_id` -> the slot's end time (epoch seconds). A join is one `TransactWriteItems`: counter still at the
+version that was read + `waitlists.<slot_id>` set + queue row put. Leaving, accepting, an expired offer and a closed slot delete the
+row and the map entry in one transaction. The cap of 5 therefore never depends on the eventually consistent `patient-index` or on
+the RDS lock. The end time makes the counter correct even though DynamoDB's TTL deletes finished queue rows silently: a waitlist
+whose slot has ended stops counting and the next join clears it from the map. The counter has no `joined_at`, so it is not in
+`order-index`, and its `patient_id` (`#counter`) is never a real patient.
+
+Older counters kept one attribute `w#<slot_id>` per waitlist. They are still understood and are rewritten as the map by the next
+join or leave; the one-off job `{"job": "migrate_waitlist_counters"}` converts all of them at once.

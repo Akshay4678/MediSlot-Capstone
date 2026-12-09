@@ -5,7 +5,6 @@ Triggers
                          {"job": "reminders"}       every 5 min    -> reminders.run
                          {"job": "attendance"}       every minute    -> attendance.run
   By hand (one-off)      {"job": "subscribe_users"}          e-mail subscriptions for every patient and doctor
-                         {"job": "migrate_waitlist_counters"} old waitlist counters -> the `waitlists` map
   SQS (waitlist queue)   SlotSeatFreed events       -> waitlist.offer_next  (own queue and dead-letter queue)
 
 Every job is safe to run twice: the work is guarded by conditional writes (see each module).
@@ -48,8 +47,6 @@ def lambda_handler(event, context, deps=None, conn_factory=get_connection, dispa
             return _logged("attendance", attendance.run(conn, deps))
         if job == "subscribe_users":  # one-off / repair: e-mail subscriptions for every existing patient and doctor
             return subscriptions.subscribe_all(conn)
-        if job == "migrate_waitlist_counters":  # one-off: old w#<slot> counter attributes -> the `waitlists` map
-            return _logged(job, {"converted": deps.waitlist.migrate_counters(deps.now())})
         raise ValueError(f"unknown job {job!r}")
     finally:
         conn.close()

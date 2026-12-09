@@ -1369,15 +1369,15 @@ def test_marking_a_no_show_from_the_dashboard_returns_to_the_dashboard(client, a
     assert [c for c in api.calls if c[1] == "/doctors/me/appointments/appt-1/no-show"]
 
 
-def test_a_confirmed_appointment_that_has_not_started_shows_locked_attendance_buttons(client):
+def test_attendance_buttons_are_hidden_until_the_slot_is_running(client):
     login(client, "doctor")
     FAKE_CAN_MARK["value"] = False
     try:
         html = client.get("/doctor/").get_data(as_text=True)
     finally:
         FAKE_CAN_MARK["value"] = True
-    assert 'data-tip="Available only while this slot is running."' in html and "disabled" in html
-    assert "Active only while this slot is running" not in html          # the explanation is a hover tip, not page text
+    assert "Attended" not in html and "No-show" not in html              # nothing to click before the slot runs
+    assert "disabled" not in html or "Available only while" not in html
 
 
 def test_a_slot_that_is_over_is_not_shown_as_open(client):

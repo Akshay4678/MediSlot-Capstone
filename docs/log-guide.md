@@ -15,9 +15,7 @@ Insights, search the Lambda's log group for the tag, for example: `fields @times
 | `BLACKOUT_CREATE` | info | a blackout was added (`choice=keep` or `none`) | `slots_blocked`, `appointments_kept` |
 | `BLACKOUT_CANCEL_START/SLOT_CANCELLED/DONE` | info | "cancel all slots and add blackout" ran | per-slot and total counts |
 | `BLACKOUT_CANCEL_FAILED` | error | the cancel-all transaction failed and was rolled back | stack trace follows; nothing was changed |
-| `WAITLIST_JOINED` | info | a patient joined a waitlist | `waitlists_now` (limit 5, from the counter) |
-| `WAITLIST_REJECTED` | info | the cap of 5 was reached | `code=WAITLIST_LIMIT_REACHED`, `limit` |
-| `WAITLIST_CONTENTION` | warning | the patient's counter kept changing during a join (6 tries) | `patient`, `slot` |
+| `WAITLIST_JOINED` | info | a patient joined a waitlist | `waitlists_now` (limit 5) |
 | `SESSION_STARTED` / `SESSION_EVICTED` | info | a device signed in / the oldest device was dropped (more than `auth/max-active-sessions`) | `user`, `jti`, `active_devices` |
 | `LOGOUT_THIS_DEVICE` / `LOGOUT_ALL_DEVICES` | info | one device or every device signed out | `user`, `jti` |
 | `OFFER_ISSUED` / `OFFER_ACCEPTED` / `OFFER_EXPIRED` | info | the life of a hold offer | `offer=` links the three lines |

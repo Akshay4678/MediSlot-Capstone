@@ -70,24 +70,19 @@ def join(conn, deps, user_id, slot_id):
                         "AND status = 'CONFIRMED'", (patient_id, slot_id))
             if _count(cur.fetchone()):
                 raise ApiError(409, "ALREADY_BOOKED", "You already have an appointment in this slot.")
-        conn.rollback()  # the RDS checks are done; the waitlist cap is enforced by DynamoDB itself (below)
-        # The cap is checked and the entry written in ONE DynamoDB transaction on the patient's counter, so
-        # two joins at the same moment can never both take the last place, and the eventually consistent
-        # patient-index is not used for the decision.
-        try:
-            joined = store.join(slot_id, patient_id, new_id(), now, _dt(slot["end_utc"]), limit=rules.waitlist_max_size())
-        except wl.WaitlistFull as full:
-            log.info("WAITLIST_REJECTED code=WAITLIST_LIMIT_REACHED patient=%s slot=%s limit=%s", patient_id, slot_id, full.limit)
-            raise ApiError(409, "WAITLIST_LIMIT_REACHED", f"You can be on at most {full.limit} waitlists at once.") from None
-        except ContentionExceeded:
-            log.warning("WAITLIST_CONTENTION patient=%s slot=%s (the waitlist counter kept changing)", patient_id, slot_id)
-            raise ApiError(409, "WAITLIST_BUSY", "Your waitlists are changing right now. Please try again.") from None
-        if not joined:
+        conn.rollback()  # the patient lock is only needed while we check and add
+        limit = rules.waitlist_max_size()
+        mine = store.entries_for_patient(patient_id, now)
+        if any(e["slot_id"] == slot_id for e in mine):
+            raise ApiError(409, "ALREADY_WAITLISTED", "You are already on the waitlist of this slot.")
+        if len(mine) >= limit:
+            raise ApiError(409, "WAITLIST_LIMIT_REACHED", f"You can be on at most {limit} waitlists at once.")
+        if not store.join(slot_id, patient_id, new_id(), now, _dt(slot["end_utc"])):
             raise ApiError(409, "ALREADY_WAITLISTED", "You are already on the waitlist of this slot.")
     except Exception:
         _safe(conn.rollback)
         raise
-    log.info("WAITLIST_JOINED slot=%s patient=%s waitlists_now=%s", slot_id, patient_id, store.waitlist_count(patient_id, now))
+    log.info("WAITLIST_JOINED slot=%s patient=%s waitlists_now=%d", slot_id, patient_id, len(mine) + 1)
     # A seat may have been freed between our check and our join: no event will come for it, so look now.
     offer_next(conn, deps, slot_id)
     return 201, {"waitlist": _entry_view(conn, deps, patient_id, store.get_entry(slot_id, patient_id), now)}

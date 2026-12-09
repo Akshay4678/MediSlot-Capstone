@@ -39,8 +39,7 @@
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}"><input type="hidden" name="next" value="appointments">
             <span class="tip" data-tip="Patient came. This is also the default: if you choose nothing before this slot ends, the patient is marked as attended."><button name="outcome" value="complete" class="secondary" type="submit">Attended</button></span>
             <span class="tip" data-tip="Patient did not come. The fee is kept and the slot is closed."><button name="outcome" value="no-show" class="danger" type="submit" onclick="return confirm('Mark this patient as a no-show? The fee is kept and the slot is closed.');">No-show &ndash; close slot</button></span>
-          </form>{% elif a.status == 'CONFIRMED' %}
-          <span class="attendance"><span class="tip" data-tip="Available only while this slot is running."><button class="secondary" type="button" disabled>Attended</button></span> <span class="tip" data-tip="Available only while this slot is running."><button class="danger" type="button" disabled>No-show &ndash; close slot</button></span></span>{% endif %}</td>
+          </form>{% endif %}</td>
       </tr>
     {% endfor %}
     </tbody>

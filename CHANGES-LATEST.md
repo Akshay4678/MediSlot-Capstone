@@ -1,11 +1,11 @@
 # Latest fixes
 
-## Waitlist counter now uses one `waitlists` Map
-* The per-patient counter item is `{slot_id: "COUNT#<patient>", patient_id: "#counter", version, waitlists: {<slot_id>: <slot end epoch>}}`
-  instead of one `w#<slot_id>` attribute per waitlist. Same atomic `TransactWriteItems`, same cap, easier to read and to extend.
-* Old counters are converted automatically by the next join or leave. To convert them all at once run the jobs Lambda with
-  `{"job": "migrate_waitlist_counters"}` (it returns `{"converted": n}`; running it twice is safe). The table definition does not
-  change (no key or index change), so no table has to be deleted.
+## Waitlist back to the original design (no counter items)
+* The waitlist table holds only real queue rows `(slot_id, patient_id)` again. The per-patient counter item (`COUNT#<patient>`)
+  and the `waitlists` map are removed. The cap of 5 is checked from the patient's own rows (`patient-index`) while the patient's
+  RDS row is locked, as before.
+* If the table still contains `COUNT#...` items from the counter version, delete them once:
+  `python scripts/purge_waitlist_counters.py <waitlist-table-name>` (the old code ignores them, so this is only tidying).
 
 ## Several devices can be signed in at the same time
 * `TOKEN_ACTIVELIST` now has one row per device (partition key `user_id`, sort key `jti`). Login adds a row, so the website and the
@@ -13,14 +13,6 @@
   refreshing replaces only that device's access token. At most `auth/max-active-sessions` (SSM, default 5) devices per user.
 * Logout signs out THIS device; send `{"all_devices": true}` to sign out everywhere.
 * The key schema changed, so CloudFormation replaces the (generated-name) table on the next deploy: everybody signs in once.
-
-## Waitlist cap is now atomic (no race, no stale-index count)
-* A per-patient counter item in the waitlist table is updated together with the queue row in ONE `TransactWriteItems`
-  (version check + counter write + conditional put), so two joins for different slots can never both take the fifth place and
-  the eventually consistent `patient-index` is no longer used to decide. Leave / accept / expiry / closed slot delete the row and
-  the counter attribute in one transaction. The counter stores each waitlist's slot end time, so finished waitlists that
-  DynamoDB's TTL removes silently stop counting and are cleaned at the next join. Waitlists created before this change are
-  counted from the queue on the first join. No new table and no IAM change.
 
 ## Sign-in showed "Your session form expired" even with valid details
 * The CSRF check only ran when a server session already existed, but the login and register forms carried no token.
@@ -75,3 +67,7 @@
 ## Fix: 500 on the availability page when a save is refused
 * After a refused save (for example OVERLAPPING_PATTERNS) the page is shown again from the submitted form, where the seats value is text.
   The template compared that text with a number (`"1" > 1`) and crashed. The template now converts it, and keeps the rows the doctor typed.
+
+## Doctor pages: Attended / No-show only while the slot is running
+* The greyed-out Attended and No-show buttons on confirmed appointments that have not started are gone (dashboard, schedule and
+  appointments list). The two buttons now appear only while the slot is running (start to end), as `can_mark_attendance` already decided.

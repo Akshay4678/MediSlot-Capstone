@@ -245,6 +245,28 @@ def test_mandatory_3_the_same_holds_when_the_database_move_fails_after_the_claim
     assert deps.slot_table.items["b"]["booked_count"] == 0 and deps.slot_table.items["a"]["booked_count"] == 1
 
 
+def test_a_failure_right_after_the_seat_was_claimed_gives_the_seat_back(world):
+    conn, deps = world
+    appt = book(conn, deps, "u-1", "a")
+    deps.metrics.put = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("CloudWatch is down"))
+    deps.slot_table.items.setdefault("b", {"slot_id": "b", "booked_count": 0, "version": 1})
+    state = saga.validate(conn, deps, {"user_id": "u-1", "appointment_id": appt, "target_slot_id": "b"})
+    deps.slots.reserve = (lambda real: (lambda slot, cap: setattr(real_res := real(slot, cap), "conflicts", 1) or real_res))(deps.slots.reserve)
+    with pytest.raises(RuntimeError):
+        saga.claim_target(conn, deps, state)
+    assert deps.slot_table.items["b"]["booked_count"] == 0      # the claimed seat was not left behind
+
+
+def test_a_failing_metric_cannot_make_compensate_run_the_release_twice(world):
+    conn, deps = world
+    appt = book(conn, deps, "u-1", "a")
+    state = saga.claim_target(conn, deps, saga.validate(
+        conn, deps, {"user_id": "u-1", "appointment_id": appt, "target_slot_id": "b"}))
+    deps.metrics.put = lambda *a, **k: (_ for _ in ()).throw(RuntimeError("CloudWatch is down"))
+    saga.compensate(conn, deps, state)                           # must not raise: Step Functions would retry it
+    assert deps.slot_table.items["b"]["booked_count"] == 0
+
+
 def test_compensation_is_safe_when_nothing_had_moved_yet(world):
     conn, deps = world
     appt = book(conn, deps, "u-1", "a")

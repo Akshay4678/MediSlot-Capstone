@@ -222,7 +222,7 @@ Resources:
                 "Payload.$": "States.JsonMerge($, States.StringToJson('{\"step\":\"claim_target\"}'), false)"
               },
               "OutputPath": "$.Payload",
-              "Retry": [{"ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 1, "MaxAttempts": 2, "BackoffRate": 2}],
+              "Retry": [{"ErrorEquals": ["Lambda.TooManyRequestsException"], "IntervalSeconds": 1, "MaxAttempts": 3, "BackoffRate": 2}],
               "Next": "MoveAppointment"
             },
             "MoveAppointment": {
@@ -245,7 +245,7 @@ Resources:
                 "Payload.$": "States.JsonMerge($, States.StringToJson('{\"step\":\"release_original\"}'), false)"
               },
               "OutputPath": "$.Payload",
-              "Retry": [{"ErrorEquals": ["Lambda.ServiceException", "Lambda.AWSLambdaException", "Lambda.SdkClientException", "Lambda.TooManyRequestsException"], "IntervalSeconds": 1, "MaxAttempts": 2, "BackoffRate": 2}],
+              "Retry": [{"ErrorEquals": ["Lambda.TooManyRequestsException"], "IntervalSeconds": 1, "MaxAttempts": 3, "BackoffRate": 2}],
               "Catch": [{"ErrorEquals": ["States.ALL"], "ResultPath": "$.error", "Next": "Compensate"}],
               "Next": "Publish"
             },

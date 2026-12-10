@@ -1,5 +1,14 @@
 # Latest fixes
 
+## Reschedule saga: no double claim, no double release
+* `ClaimTarget` and `ReleaseOriginal` (the two steps that change a DynamoDB seat) are retried by Step Functions only on
+  `Lambda.TooManyRequestsException` (Lambda never started). Before, a retry after a lost response could take the target seat twice
+  or give the original seat back twice (which frees a seat owned by another patient).
+* `claim_target`: if anything fails right after the seat was taken, it releases the seat itself (the state machine never learns
+  about it otherwise).
+* `compensate`: the metric call can no longer fail it, so a Step Functions retry cannot release the target seat a second time.
+* Validate and a refused ClaimTarget need no undo (nothing was taken); MoveAppointment and ReleaseOriginal failures go to Compensate.
+
 ## Waitlist back to the original design (no counter items)
 * The waitlist table holds only real queue rows `(slot_id, patient_id)` again. The per-patient counter item (`COUNT#<patient>`)
   and the `waitlists` map are removed. The cap of 5 is checked from the patient's own rows (`patient-index`) while the patient's

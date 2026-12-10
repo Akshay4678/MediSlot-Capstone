@@ -101,6 +101,16 @@ def test_workflow_template_embeds_valid_state_machine_json():
     assert "AWS::StepFunctions::StateMachine" in text and "StateMachineType: EXPRESS" in text
 
 
+def test_steps_that_change_a_dynamodb_seat_are_retried_only_when_lambda_never_started():
+    text = (CFN / "workflow.yaml").read_text()
+    for state in ("ClaimTarget", "ReleaseOriginal"):
+        block = text[text.index(f'"{state}": {{'):]
+        start = block.index('"Retry"')
+        retry = block[start:block.index("\n", start)]          # the Retry line only (the Catch below uses States.ALL)
+        assert "Lambda.TooManyRequestsException" in retry
+        assert "SdkClientException" not in retry and "ServiceException" not in retry and "States.ALL" not in retry
+
+
 def test_notification_queues_each_have_a_dead_letter_queue_with_a_redrive_policy():
     doc = load("notifications")["Resources"]
     queues = {k: v for k, v in doc.items() if v["Type"] == "AWS::SQS::Queue"}

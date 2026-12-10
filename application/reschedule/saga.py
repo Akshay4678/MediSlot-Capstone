@@ -5,6 +5,8 @@ Why a saga
   There is no transaction across them, so the move is split into small steps, each with an explicit undo.
   AWS Step Functions (infrastructure/cloudformation/workflow.yaml) runs the steps, retries the ones that can
   be retried and runs the compensation when a later step fails. This module holds the steps themselves.
+  A step that changes a DynamoDB seat (claim_target, release_original) is retried by Step Functions only when
+  Lambda was too busy to start it: any other retry could run it twice and take or give back a seat twice.
 
 The steps, in order
   1 validate           read-only. Owner, CONFIRMED, fewer than 2 reschedules, at least 6 hours to the start,
@@ -135,10 +137,16 @@ def claim_target(conn, deps, state):
         raise SagaRejected(409, "SLOT_FULL", "The target slot is full. Your current appointment is unchanged.") from None
     except ContentionExceeded:
         raise SagaRejected(409, "BOOKING_CONFLICT", "Too many people are booking that slot right now. Please try again.") from None
-    if reservation.conflicts:
-        deps.metrics.put("BookingConflictRetries", reservation.conflicts)
-    log.info("RESCHEDULE_TARGET_CLAIMED appointment=%s target=%s dynamodb_booked_count=%s conflict_retries=%s",
-             state["appointment_id"], state["target_slot_id"], reservation.booked_count, reservation.conflicts)
+    try:
+        if reservation.conflicts:
+            deps.metrics.put("BookingConflictRetries", reservation.conflicts)
+        log.info("RESCHEDULE_TARGET_CLAIMED appointment=%s target=%s dynamodb_booked_count=%s conflict_retries=%s",
+                 state["appointment_id"], state["target_slot_id"], reservation.booked_count, reservation.conflicts)
+    except Exception:
+        # The seat IS taken but this step is about to fail, so the state machine will never learn about it
+        # (target_claimed would be lost). Give the seat back here, the only place that knows.
+        _safe(deps.slots.release, state["target_slot_id"])
+        raise
     return dict(state, target_claimed=True)
 
 
@@ -241,7 +249,9 @@ def compensate(conn, deps, state):
         deps.slots.release(target_id)
     if state.get("original_released"):  # cannot happen in the current order; kept so a reordering stays safe
         deps.slots.reserve(original, int(state.get("original_capacity", 1)))
-    deps.metrics.put("ReschedulesCompensated", 1)
+    # Nothing below may raise: Step Functions retries a failed Compensate, and a second run would release the
+    # target seat a second time (which frees a seat that belongs to another patient).
+    _safe(deps.metrics.put, "ReschedulesCompensated", 1)
     log.warning("RESCHEDULE_COMPENSATED appointment=%s moved_back=%s target_seat_released=%s original_seat_restored=%s "
                 "(if original_seat_restored is False and the original was released, run a seat-count check)",
                 appointment_id, moved_back, bool(state.get("target_claimed")), bool(state.get("original_released")))
